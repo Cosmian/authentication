@@ -143,6 +143,8 @@ export const RealmFormDrawer: React.FC<RealmFormDrawerProps> = ({ open, realm, o
                 saml: toSamlFormValues(realm.auth_params.saml_params),
             };
             form.setFieldsValue(values);
+            // The server always enforces password changes in the admin realm (the checkbox is disabled).
+            if (realm.id === SUPER_ADMIN_REALM_ID) form.setFieldValue("allow_expired_passwords", false);
             const up = realm.auth_params.username_password_params !== null;
             const jwt = realm.auth_params.jwt_params !== null;
             const totp = Boolean(realm.auth_params.totp_params);
@@ -172,10 +174,7 @@ export const RealmFormDrawer: React.FC<RealmFormDrawerProps> = ({ open, realm, o
         setSubmitting(true);
         setSubmitError(null);
         const authParams: RealmAuthParams = {
-            // The server always enforces password changes in the admin realm.
-            username_password_params: upEnabled
-                ? { allow_expired_passwords: !isAdminRealm && (values.allow_expired_passwords ?? false) }
-                : null,
+            username_password_params: upEnabled ? { allow_expired_passwords: values.allow_expired_passwords ?? false } : null,
             jwt_params: jwtEnabled
                 ? {
                       idp_params: values.idp_params ?? [],
