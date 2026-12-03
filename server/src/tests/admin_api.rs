@@ -857,6 +857,83 @@ async fn test_add_admin_to_realm_idempotent() -> AuthResult<()> {
     ctx.stop_server().await
 }
 
+// ── Concurrent membership changes ─────────────────────────────────────────────
+
+/// Concurrent `PUT`/`DELETE /admins/{id}/realms/{realm_id}` for one admin all take effect: each
+/// call used to write back the whole realm list it had read, so one silently undid another.
+#[actix_web::test]
+async fn test_concurrent_realm_membership_changes_are_not_lost() -> AuthResult<()> {
+    init_test_logging(None);
+    let ctx = start_default_test_server().await?;
+    let super_admin = authenticate_as_admin(&ctx).await?;
+
+    // A realm admin of four realms, and a target admin it manages through two of them.
+    let realms = ["conc_r1", "conc_r2", "conc_r3", "conc_r4"];
+    for realm in realms {
+        super_admin
+            .create_realm_as_super_admin(&test_realm(realm))
+            .await?;
+    }
+    let login = "conc_radmin";
+    super_admin
+        .create_admin_credentials_in_realm(
+            ADMIN_REALM,
+            &create_userpass(ADMIN_REALM, login, "realm_admin_pass", false)?,
+        )
+        .await?;
+    let mut radmin = test_admin("conc_radmin_user");
+    radmin.realms = realms.iter().map(ToString::to_string).collect();
+    radmin.userpass = Some(login.to_string());
+    super_admin.create_admin_as_super_admin(&radmin).await?;
+    let realm_admin = ctx.get_test_client(AuthClientScheme::UsernamePassword {
+        username: login.to_string(),
+        password: "realm_admin_pass".to_string(),
+    });
+    realm_admin.login(ADMIN_REALM, None).await?;
+
+    let mut target = test_admin("conc_target");
+    target.realms = vec![realms[0].to_string(), realms[1].to_string()];
+    realm_admin.create_admin_as_super_admin(&target).await?;
+
+    for round in 0..8 {
+        // Alternate between moving the target to r3/r4 and back to r1/r2.
+        let (leave, join) = if round % 2 == 0 {
+            (&realms[..2], &realms[2..])
+        } else {
+            (&realms[2..], &realms[..2])
+        };
+        let (results_leave, results_join) = futures::future::join(
+            futures::future::join_all(
+                leave
+                    .iter()
+                    .map(|r| realm_admin.remove_admin_from_realm("conc_target", r)),
+            ),
+            futures::future::join_all(
+                join.iter()
+                    .map(|r| realm_admin.add_admin_to_realm("conc_target", r)),
+            ),
+        )
+        .await;
+        for result in results_leave.into_iter().chain(results_join) {
+            result?;
+        }
+
+        let mut expected: Vec<String> = join.iter().map(ToString::to_string).collect();
+        expected.sort();
+        let mut actual = super_admin
+            .get_admin_as_super_admin("conc_target")
+            .await?
+            .realms;
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "round {round}: a membership change was lost"
+        );
+    }
+
+    ctx.stop_server().await
+}
+
 // ── Realm-admin update_user ───────────────────────────────────────────────────
 
 /// A realm admin can update a user that belongs exclusively to their realm.

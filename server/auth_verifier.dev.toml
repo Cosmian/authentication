@@ -8,13 +8,17 @@
 #
 # On first start the DB is initialized automatically with:
 #   - Admin realm ("_") with username/password authentication enabled
-#   - Super-admin account: username "admin", password "change_me"
+#   - Super-admin account: username "admin", password from [bootstrap_admin] below
 #
 # Login at: http://localhost:8080/admin-ui
 # =============================================================================
 
 host_name = "127.0.0.1"
 host_port = 8443
+
+# The TLS and JWT keys below are the public test fixtures of the source tree: the server
+# refuses them unless this is set. NEVER set it outside local development.
+insecure_allow_test_keys = true
 
 # ---------------------------------------------------------------------------
 # Admin UI — serves the pre-built admin UI at /admin-ui.
@@ -67,6 +71,12 @@ cert_ec_public_key = "server/src/tests/certificates/ec/auth.user1.cert.pem"
 auto_init_schema = true
 backend = "sqlite"
 connection_url = "sqlite:///tmp/path.db"
+
+# ---------------------------------------------------------------------------
+# Bootstrap super admin — development password, 12 characters minimum
+# ---------------------------------------------------------------------------
+[bootstrap_admin]
+password = "dev-admin-password"
 
 # ---------------------------------------------------------------------------
 # Dev seed

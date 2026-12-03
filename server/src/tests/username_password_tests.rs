@@ -2,11 +2,13 @@ use crate::{
     AuthError, AuthResult, AuthScheme, AuthenticationNextStep, Realm, RealmAuthParams,
     UsernamePasswordParams,
     client::AuthClientScheme,
-    database::{APP_REALM_ADMIN_INITIAL_PASSWORD, APP_REALM_ADMIN_USERNAME},
+    database::APP_REALM_ADMIN_USERNAME,
     models::{ADMIN_REALM, PasswordInput, UserPass},
+    tests::TEST_BOOTSTRAP_ADMIN_PASSWORD,
     tests::{
-        helpers::{authenticate_as_admin, create_userpass},
-        init_test_logging, start_default_test_server,
+        get_default_server_params,
+        helpers::{authenticate_as_admin, create_userpass, is_http},
+        init_test_logging, start_default_test_server, start_test_server,
     },
 };
 use cosmian_logger::info;
@@ -22,7 +24,7 @@ async fn test_valid_basic_auth() -> AuthResult<()> {
     info!("Configuring a test client with UsernamePassword authentication");
 
     let username = APP_REALM_ADMIN_USERNAME.to_string();
-    let password = APP_REALM_ADMIN_INITIAL_PASSWORD.to_string();
+    let password = TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string();
     let realm = ADMIN_REALM.to_string();
 
     let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
@@ -92,7 +94,7 @@ async fn test_invalid_username_returns_401() -> AuthResult<()> {
 
     let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: "user_that_does_not_exist".to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
 
     let result = client.login(ADMIN_REALM, None).await;
@@ -146,7 +148,7 @@ async fn test_invalid_realm_returns_error() -> AuthResult<()> {
 
     let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
 
     let result = client.login("realm_that_does_not_exist", None).await;
@@ -209,7 +211,7 @@ async fn authenticate_as_admin_for_up_tests(
 ) -> AuthResult<crate::client::AuthClient> {
     let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
     let (result, cookie) = client.login(ADMIN_REALM, None).await?;
     assert!(
@@ -223,16 +225,14 @@ async fn authenticate_as_admin_for_up_tests(
     Ok(client)
 }
 
-/// When the realm has `allow_expired_passwords: false` and the credential has
-/// `change_password: true`, login must be blocked with HTTP 403.
-#[actix_web::test]
-async fn test_login_with_expired_password_blocked() -> AuthResult<()> {
-    init_test_logging(None);
-    let ctx = start_default_test_server().await?;
-    let admin = authenticate_as_admin_for_up_tests(&ctx).await?;
-
-    // Create a realm that does NOT allow expired passwords.
-    let realm_id = "up_expired_blocked_realm";
+/// Creates a realm that refuses expired passwords and a user in it whose password must be
+/// changed.
+async fn realm_with_expired_user(
+    admin: &crate::client::AuthClient,
+    realm_id: &str,
+    username: &str,
+    password: &str,
+) -> AuthResult<()> {
     admin
         .create_realm_as_super_admin(&Realm {
             id: realm_id.to_string(),
@@ -247,32 +247,163 @@ async fn test_login_with_expired_password_blocked() -> AuthResult<()> {
             certificate_max_age_seconds: 365 * 24 * 3600,
         })
         .await?;
+    admin
+        .create_admin_credentials_in_realm(
+            realm_id,
+            &make_expired_userpass(realm_id, username, password)?,
+        )
+        .await
+}
 
-    // Register a credential with change_password: true.
+/// When the realm has `allow_expired_passwords: false` and the credential has
+/// `change_password: true`, login answers `ChangePassword` and opens no session.
+#[actix_web::test]
+async fn test_login_with_expired_password_requires_a_new_password() -> AuthResult<()> {
+    init_test_logging(None);
+    let ctx = start_default_test_server().await?;
+    let admin = authenticate_as_admin_for_up_tests(&ctx).await?;
+
+    let realm_id = "up_expired_blocked_realm";
     let username = "expired_user";
     let password = "password123";
-    let userpass = make_expired_userpass(realm_id, username, password)?;
-    admin
-        .create_admin_credentials_in_realm(realm_id, &userpass)
-        .await?;
+    realm_with_expired_user(&admin, realm_id, username, password).await?;
 
-    // Login must fail — the server returns HTTP 403 "Password expired".
     let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: username.to_string(),
         password: password.to_string(),
     });
-    let result = client.login(realm_id, None).await;
+    let (result, cookie) = client.login(realm_id, None).await?;
+    assert!(
+        matches!(result.next_step, AuthenticationNextStep::ChangePassword),
+        "Expected ChangePassword, got {:?}",
+        result.next_step
+    );
+    assert!(result.session_id.is_none(), "no session before the change");
+    assert!(cookie.is_none(), "no cookie before the change");
 
+    ctx.stop_server().await
+}
+
+/// Sending `new_password` replaces the expired password, opens the session, and the old
+/// password stops working.
+#[actix_web::test]
+async fn test_new_password_at_login_replaces_the_expired_password() -> AuthResult<()> {
+    init_test_logging(None);
+    let ctx = start_default_test_server().await?;
+    let admin = authenticate_as_admin_for_up_tests(&ctx).await?;
+
+    let realm_id = "up_change_password_realm";
+    let username = "changing_user";
+    let password = "password123";
+    let new_password = "a-brand-new-password";
+    realm_with_expired_user(&admin, realm_id, username, password).await?;
+
+    let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
+        username: username.to_string(),
+        password: password.to_string(),
+    });
+    let (result, cookie) = client
+        .login_with_new_password(realm_id, None, new_password.to_string())
+        .await?;
+    assert!(matches!(
+        result.next_step,
+        AuthenticationNextStep::Authenticated
+    ));
+    assert!(result.session_id.is_some() && cookie.is_some());
+
+    // The old password is refused; the new one logs in directly, without another change step.
+    let result = client.login(realm_id, None).await;
+    assert!(is_http(&result, 401), "{result:?}");
+    let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
+        username: username.to_string(),
+        password: new_password.to_string(),
+    });
+    let (result, _) = client.login(realm_id, None).await?;
+    assert!(matches!(
+        result.next_step,
+        AuthenticationNextStep::Authenticated
+    ));
+
+    ctx.stop_server().await
+}
+
+/// A weak new password, or the current one again, is refused and leaves the account
+/// without a session.
+#[actix_web::test]
+async fn test_weak_or_unchanged_new_password_is_refused() -> AuthResult<()> {
+    init_test_logging(None);
+    let ctx = start_default_test_server().await?;
+    let admin = authenticate_as_admin_for_up_tests(&ctx).await?;
+
+    let realm_id = "up_weak_password_realm";
+    let username = "weak_user";
+    let password = "password-123456";
+    realm_with_expired_user(&admin, realm_id, username, password).await?;
+
+    let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
+        username: username.to_string(),
+        password: password.to_string(),
+    });
+    for refused in ["short", "change_me", password] {
+        let result = client
+            .login_with_new_password(realm_id, None, refused.to_string())
+            .await;
+        assert!(is_http(&result, 400), "'{refused}': {result:?}");
+    }
+    // Still not allowed in.
+    let (result, cookie) = client.login(realm_id, None).await?;
+    assert!(matches!(
+        result.next_step,
+        AuthenticationNextStep::ChangePassword
+    ));
+    assert!(cookie.is_none());
+
+    ctx.stop_server().await
+}
+
+/// The admin realm cannot be switched back to ignoring password changes.
+#[actix_web::test]
+async fn test_admin_realm_cannot_allow_expired_passwords() -> AuthResult<()> {
+    init_test_logging(None);
+    let ctx = start_default_test_server().await?;
+    let admin = authenticate_as_admin_for_up_tests(&ctx).await?;
+
+    let mut realm = admin.get_realm_as_super_admin(ADMIN_REALM).await?;
     assert!(
-        result.is_err(),
-        "Expected login to fail when password is expired and allow_expired_passwords is false"
+        !realm
+            .auth_params
+            .username_password_params
+            .as_ref()
+            .expect("userpass is enabled on the admin realm")
+            .allow_expired_passwords
     );
-    let msg = result.unwrap_err().to_string();
-    assert!(
-        msg.contains("403"),
-        "Expected HTTP 403 for expired password when not allowed, got: {msg}"
-    );
-    info!("Expired password correctly blocked with 403");
+    realm
+        .auth_params
+        .username_password_params
+        .as_mut()
+        .expect("userpass is enabled on the admin realm")
+        .allow_expired_passwords = true;
+    let result = admin.update_realm_as_super_admin(ADMIN_REALM, &realm).await;
+    assert!(is_http(&result, 400), "{result:?}");
+
+    ctx.stop_server().await
+}
+
+/// A fresh install has no default credential: without `bootstrap_admin`, the super admin gets
+/// a random password, and `admin` / `change_me` does not log in.
+#[actix_web::test]
+async fn test_fresh_install_refuses_the_retired_default_credential() -> AuthResult<()> {
+    init_test_logging(None);
+    let mut params = get_default_server_params()?;
+    params.bootstrap_admin = None;
+    let ctx = start_test_server(params).await?;
+
+    let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
+        username: APP_REALM_ADMIN_USERNAME.to_string(),
+        password: "change_me".to_string(),
+    });
+    let result = client.login(ADMIN_REALM, None).await;
+    assert!(is_http(&result, 401), "{result:?}");
 
     ctx.stop_server().await
 }

@@ -262,15 +262,18 @@ A `_` session is not tied to `/realms/_/…`: it authorises calls on `/realms/{r
 
 ## Bootstrapping the First Super Admin
 
-At startup the server creates whichever of these is missing:
+At startup the server creates the `_` realm if it is missing, with username/password authentication and
+`allow_expired_passwords: false`. On the first start (no admin exists yet) it also creates:
 
-1. The `_` realm, with username/password authentication and `allow_expired_passwords: true`.
-2. A `UserPass` entry `admin` in realm `_`, with the password `change_me` and `change_password: true`.
-3. An `Admin` record `admin` with `realms: ["_"]` and `userpass: "admin"`.
+1. A `UserPass` entry `admin` in realm `_`, with the password of the `bootstrap_admin` settings
+   (`change_password: false`) or, without them, a random password written once to the log
+   (`change_password: true`).
+2. An `Admin` record `admin` with `realms: ["_"]` and `userpass: "admin"`.
 
-The username and initial password are fixed. Because `_` accepts expired passwords, the
-`change_password` flag does not block the login: change the password right after the first
-start, as shown in [Installation](installation.md#5-bootstrap-the-first-administrator).
+There is no default password. Realm `_` enforces `change_password`: the login of an account that must
+change its password answers `ChangePassword` and opens no session until it is repeated with
+`new_password` (at least 12 characters, different from the current one). See
+[Installation](installation.md#5-bootstrap-the-first-administrator).
 
 ---
 

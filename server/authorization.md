@@ -23,7 +23,7 @@ A **super admin** is a `Admin` record whose `realms` list contains the special s
 
 Super admins can perform **all** management operations: create, read, update, and delete realms and `Admin` records.
 
-The initial super admin (seeded at first start) is the `Admin` record whose credentials are configured by `APP_REALM_ADMIN_USERNAME` / `APP_REALM_ADMIN_INITIAL_PASSWORD`.
+The initial super admin (seeded at first start) is the `Admin` record `admin` (`APP_REALM_ADMIN_USERNAME`), whose password comes from the `[bootstrap_admin]` setting or, without it, is generated and logged once (there is no default password).
 
 ```rust
 pub fn is_super_admin(&self) -> bool {

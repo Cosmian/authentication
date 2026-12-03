@@ -24,34 +24,37 @@ for the `pnpm` commands below.
 From the **workspace root**:
 
 ```bash
-cargo build -p auth_server
+cargo build -p auth_verifier
 ```
 
-The binary is written to `target/debug/auth_server`.
+The binary is written to `target/debug/auth_verifier`.
 
 ---
 
 ## 2. Start the auth server
 
 ```bash
-cargo run -p auth_server -- server/auth_server.dev.toml
+cargo run -p auth_verifier -- server/auth_verifier.dev.toml
 ```
 
-`server/auth_server.dev.toml` is a minimal development configuration that:
+`server/auth_verifier.dev.toml` is a minimal development configuration that:
 
 - Binds to `https://localhost:8443`
-- Uses the self-signed test TLS certificates bundled with the source tree
+- Uses the self-signed test TLS certificates bundled with the source tree. Their private keys
+  are public, so the server refuses them unless `insecure_allow_test_keys = true`, which this
+  development configuration sets (never do so elsewhere)
 - Uses an **in-memory SQLite database** (data is lost when the server stops)
-- Auto-creates the schema and seeds the initial admin on first start
+- Auto-creates the schema and seeds the initial admin on first start, with the
+  `[bootstrap_admin]` password of the configuration
 
 On first start you will see a log line similar to:
 
-```
-INFO  auth_server > server listening on https://localhost:8443
+```text
+INFO  auth_verifier > server listening on https://localhost:8443
 ```
 
 > **Persistent data**: replace `sqlite::memory:` with
-> `sqlite://auth_server_dev.db` in `server/auth_server.dev.toml` to keep
+> `sqlite://auth_verifier_dev.db` in `server/auth_verifier.dev.toml` to keep
 > data between restarts.
 
 ---
@@ -73,23 +76,21 @@ Vite starts at `http://localhost:5173/admin-ui`.
 
 Open `http://localhost:5173/admin-ui` in your browser.
 
-| Field    | Value       |
-| -------- | ----------- |
-| Username | `admin`     |
-| Password | `change_me` |
+| Field    | Value                |
+| -------- | -------------------- |
+| Username | `admin`              |
+| Password | `dev-admin-password` |
 
-The initial `admin` account is a super-admin seeded automatically by the
-server on first start.
-
-> The account is created with `change_password: true`, but the admin realm
-> has `allow_expired_passwords: true`, so the login succeeds immediately
-> without a forced password-change step.
+The `admin` account is a super-admin created by the server on first start, with the
+`[bootstrap_admin]` password of `server/auth_verifier.dev.toml`. There is no default password: a
+server started without that section generates a random one, written once to its log, which the
+login page asks you to replace (**New password**) before opening the session.
 
 ---
 
 ## Architecture: how requests flow
 
-```
+```text
 Browser
   ↓  http://localhost:5173/admin-ui
 Vite dev server (port 5173)
@@ -122,25 +123,25 @@ VITE_AUTH_URL=https://my-server:9000 pnpm dev
 
 ## Troubleshooting
 
-**Browser shows "Failed to fetch" or network error on login**
+### Browser shows "Failed to fetch" or network error on login
 
 - Confirm the auth server is running: `curl -k https://localhost:8443/public/version`
 - Check the server log for startup errors (bad cert path, port already in use)
 
-**`ERR_CERT_AUTHORITY_INVALID` in browser**
+### `ERR_CERT_AUTHORITY_INVALID` in browser
 
 The Vite proxy strips TLS verification (`secure: false`), so browser cert
 errors should not appear for proxied API calls. If you see them on the UI
 page itself, the UI assets are served over plain HTTP from Vite — this is
 expected.
 
-**Session cookie not set / always redirected to login**
+### Session cookie not set / always redirected to login
 
 The Vite proxy forwards the `Set-Cookie` header from the server to the
 browser. Ensure you are opening `http://localhost:5173/admin-ui` (not the
 HTTPS server directly) so the cookie domain matches.
 
-**`cargo run` fails with "address already in use"**
+### `cargo run` fails with "address already in use"
 
 Another process is using port 8443. Find and stop it:
 
@@ -148,11 +149,11 @@ Another process is using port 8443. Find and stop it:
 lsof -ti :8443 | xargs kill
 ```
 
-**Data is gone after restarting the server**
+### Data is gone after restarting the server
 
 The dev config uses `sqlite::memory:`. Switch to a file-based DB in
-`server/auth_server.dev.toml`:
+`server/auth_verifier.dev.toml`:
 
 ```toml
-connection_url = "sqlite://auth_server_dev.db"
+connection_url = "sqlite://auth_verifier_dev.db"
 ```

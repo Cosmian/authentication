@@ -64,7 +64,8 @@ export const RealmFormDrawer: React.FC<RealmFormDrawerProps> = ({ open, realm, o
 
     const isEdit = realm !== null;
     // 2FA only exists for admin logins, so the server reads a realm's TOTP settings for realm `_` alone.
-    const showTotp = realm?.id === SUPER_ADMIN_REALM_ID;
+    const isAdminRealm = realm?.id === SUPER_ADMIN_REALM_ID;
+    const showTotp = isAdminRealm;
 
     // Track which auth method sections are enabled
     const [upEnabled, setUpEnabled] = useState(false);
@@ -171,7 +172,10 @@ export const RealmFormDrawer: React.FC<RealmFormDrawerProps> = ({ open, realm, o
         setSubmitting(true);
         setSubmitError(null);
         const authParams: RealmAuthParams = {
-            username_password_params: upEnabled ? { allow_expired_passwords: values.allow_expired_passwords ?? false } : null,
+            // The server always enforces password changes in the admin realm.
+            username_password_params: upEnabled
+                ? { allow_expired_passwords: !isAdminRealm && (values.allow_expired_passwords ?? false) }
+                : null,
             jwt_params: jwtEnabled
                 ? {
                       idp_params: values.idp_params ?? [],
@@ -258,8 +262,17 @@ export const RealmFormDrawer: React.FC<RealmFormDrawerProps> = ({ open, realm, o
                         Username / Password
                     </Checkbox>
                     {upEnabled && (
-                        <Form.Item name="allow_expired_passwords" valuePropName="checked" className="ml-6 mt-2 mb-0">
-                            <Checkbox>Allow expired passwords</Checkbox>
+                        <Form.Item
+                            name="allow_expired_passwords"
+                            valuePropName="checked"
+                            className="ml-6 mt-2 mb-0"
+                            extra={
+                                isAdminRealm
+                                    ? "Not available in the admin realm: a password flagged for change must be changed at login."
+                                    : undefined
+                            }
+                        >
+                            <Checkbox disabled={isAdminRealm}>Allow expired passwords</Checkbox>
                         </Form.Item>
                     )}
                 </div>

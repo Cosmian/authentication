@@ -4,6 +4,7 @@
 use crate::{
     AuthError,
     database::{AuthDbError, Database},
+    middleware::AccountThrottle,
     models::ADMIN_REALM,
     server::parameters::ServerParams,
 };
@@ -22,6 +23,7 @@ pub async fn vault_userpass_login(
     body: Bytes,
     database: Data<Arc<dyn Database>>,
     server_params: Data<Arc<ServerParams>>,
+    throttle: Data<Arc<AccountThrottle>>,
 ) -> Result<HttpResponse, AuthError> {
     let username = username.into_inner();
     let realm_id = server_params
@@ -40,11 +42,23 @@ pub async fn vault_userpass_login(
     let payload: VaultUserpassLoginRequest = serde_json::from_slice(&body)
         .map_err(|e| AuthError::BadRequest(format!("invalid userpass login body: {e}")))?;
 
+    if let Err(retry_after) = throttle.check(realm_id, &username) {
+        return Ok(HttpResponse::TooManyRequests()
+            .insert_header((
+                "Retry-After",
+                retry_after.as_secs().saturating_add(1).to_string(),
+            ))
+            .json(serde_json::json!({
+                "errors": ["too many failed attempts on this account, try again later"]
+            })));
+    }
+
     match database
         .validate_userpass(realm_id, &username, &payload.password)
         .await
     {
         Err(AuthDbError::InvalidCredentials) => {
+            throttle.record_failure(realm_id, &username);
             return Err(AuthError::Forbidden(
                 "invalid username or password".to_owned(),
             ));
@@ -55,7 +69,7 @@ pub async fn vault_userpass_login(
                 "password change required: log in to the Auth Verifier first".to_owned(),
             ));
         }
-        Ok(false) => {}
+        Ok(false) => throttle.record_success(realm_id, &username),
     }
     if database
         .is_totp_enabled(realm_id, &username)

@@ -473,6 +473,14 @@ components:
           nullable: true
           description: 6-digit TOTP code. Required when the previous response returned TotpRequired.
           example: '482913'
+        new_password:
+          type: string
+          nullable: true
+          description: |
+            New password, sent after the previous response returned ChangePassword. At least
+            12 characters, not `change_me`, different from the current password (400 otherwise).
+            The password is replaced and the session opened.
+          example: a-brand-new-password
 
     AuthenticationResult:
       type: object
@@ -1194,6 +1202,15 @@ paths:
 
         When TOTP is enabled the first response has next_step: TotpRequired.
         Re-submit the same request with totp_code filled in.
+
+        When the password must be changed (change_password set, realm not allowing expired
+        passwords; realm `_` never does) the response has next_step: ChangePassword and NO
+        session is opened. Re-submit the same request with new_password filled in. The TOTP
+        code, when applicable, is checked first.
+
+        Repeated failures are throttled: per client IP (the address forwarded in
+        X-Forwarded-For when the peer is a configured trusted proxy) and per account
+        (realm + username), both answering 429.
       parameters:
         - name: realm
           in: query
@@ -1220,13 +1237,18 @@ paths:
                 summary: Second step with TOTP code
                 value:
                   totp_code: '482913'
+              withNewPassword:
+                summary: Replace a password that must be changed
+                value:
+                  new_password: a-brand-new-password
       responses:
         '200':
           description: |
             Authentication result. Check next_step:
             - Authenticated — session cookie set, session_id present.
             - TotpRequired — re-submit with totp_code.
-            - ChangePassword — login succeeded but password has expired.
+            - ChangePassword — the password is right but must be changed; no session is opened.
+              Re-submit with new_password.
           content:
             application/json:
               schema:
@@ -1243,12 +1265,23 @@ paths:
                     next_step: TotpRequired
                     session_id:
                 changePassword:
-                  summary: Password expired
+                  summary: Password must be changed first
                   value:
                     next_step: ChangePassword
                     session_id:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '429':
+          description: |
+            Per-IP rate limit exceeded, or the account is throttled after repeated failed logins.
+            The per-account case carries a Retry-After header (seconds).
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait before the account may log in again.
 
   /saml/{realm_id}/login:
     get:
@@ -1764,6 +1797,9 @@ paths:
         own yet (bootstrap). Once the realm has been claimed by an admin,
         only that realm's own admin(s) may update its config — the super
         admin is forbidden, even though it can still `GET`/`DELETE` the realm.
+
+        The admin realm `_` cannot allow expired passwords: setting
+        `username_password_params.allow_expired_passwords` to `true` on it answers 400.
       operationId: updateRealm
       parameters:
         - $ref: '#/components/parameters/realmId'
@@ -2009,6 +2045,10 @@ paths:
         requester administers. This prevents a realm admin from unilaterally
         handing their realm to an admin who also serves a foreign realm they
         don't control. A no-op if the admin is already a member.
+
+        Only this membership is written, so calls that change the memberships of
+        one admin concurrently all take effect. The response is the admin as
+        stored after the change, including such concurrent changes.
       operationId: addAdminToRealm
       parameters:
         - $ref: '#/components/parameters/adminId'
@@ -2028,6 +2068,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: The admin or the realm was deleted while the request ran.
 
     delete:
       tags: [Admins]
@@ -2038,6 +2080,7 @@ paths:
         also be one the requester already exclusively owns: every realm it
         currently belongs to must itself be one the requester administers
         (same rule as addAdminToRealm). A no-op if the admin is not a member.
+        Only this membership is deleted (see addAdminToRealm).
       operationId: removeAdminFromRealm
       parameters:
         - $ref: '#/components/parameters/adminId'
@@ -2057,6 +2100,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: The admin or the realm was deleted while the request ran.
 
   /realms/{realm_id}/userpass:
     post:
@@ -2435,7 +2480,8 @@ paths:
         `PUT` is accepted as well. The token's `entity_id` is `userpass:<realm>:<username>`.
         When `vault_userpass_realm` is unset the endpoint refuses every login (`403`).
         Accounts that must change their password, or that have TOTP enabled, are refused.
-        Rate limited per IP like `/login`. No authentication required.
+        Rate limited per IP like `/login`, and throttled per account after repeated failures
+        (`429` with `Retry-After`). No authentication required.
       operationId: vaultUserpassLogin
       requestBody:
         required: true
@@ -2463,6 +2509,8 @@ paths:
                     realm: kv-users
         '403':
           description: Invalid username or password, feature disabled, password change required or TOTP enabled.
+        '429':
+          description: Per-IP rate limit exceeded, or the account is throttled after repeated failed logins.
 
   /auth/approle/role/{name}:
     post:

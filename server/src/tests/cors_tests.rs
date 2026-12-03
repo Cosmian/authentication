@@ -18,15 +18,16 @@
 use crate::{
     AuthError, AuthResult,
     client::AuthClientScheme,
-    database::{APP_REALM_ADMIN_INITIAL_PASSWORD, APP_REALM_ADMIN_USERNAME},
+    database::APP_REALM_ADMIN_USERNAME,
     models::ADMIN_REALM,
+    tests::TEST_BOOTSTRAP_ADMIN_PASSWORD,
     tests::{get_default_server_params, start_test_server},
 };
 
 fn admin_scheme() -> AuthClientScheme {
     AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     }
 }
 

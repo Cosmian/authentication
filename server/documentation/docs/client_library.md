@@ -249,7 +249,12 @@ match result.next_step {
         assert!(matches!(result2.next_step, AuthenticationNextStep::Authenticated));
     }
     AuthenticationNextStep::ChangePassword => {
-        // Handle forced password change
+        // The password must be changed: no session yet. Send the login again, with the same
+        // credentials, and the new password (at least 12 characters).
+        let (result2, _) = admin
+            .login_with_new_password("_", None, prompt_for_new_password())
+            .await?;
+        assert!(matches!(result2.next_step, AuthenticationNextStep::Authenticated));
     }
 }
 ```
@@ -673,7 +678,7 @@ pub enum AuthClientScheme {
 |---------|---------|
 | `Authenticated` | Login complete; session cookie issued |
 | `TotpRequired` | Primary credentials accepted; re-submit with `totp_code` |
-| `ChangePassword` | Password has expired; must be changed |
+| `ChangePassword` | The password must be changed; no session is opened. Re-submit with `new_password` (`login_with_new_password`) |
 
 ### `ClientClaims`
 

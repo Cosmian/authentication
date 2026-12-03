@@ -31,6 +31,7 @@ cookie_store = "0.22.1"
 cosmian_logger = "0.8.1"
 futures = "0.3.31"
 hex = { version = "0.4.3", features = ["serde"] }
+ipnet = "2.12"
 jsonwebtoken = "10.3.0"
 openssl = { version = "0.10" }
 pem = "3.0.6"

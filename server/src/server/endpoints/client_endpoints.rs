@@ -1,8 +1,9 @@
-use crate::middleware::find_admin_by_login;
+use crate::database::{AuthDbError, hash_password_with_argon2};
+use crate::middleware::{AccountThrottle, PasswordChangeRequired, find_admin_by_login};
 use crate::models::{
     ADMIN_REALM, CertificateClaims, ClientClaims, LoginRequest, reject_reserved_claim_names,
 };
-use crate::server::parameters::ServerParams;
+use crate::server::parameters::{ServerParams, validate_password_strength};
 use crate::session::{self, JwksData, JwtTokenConfig, issue_token, session_id_from_cookie_value};
 use crate::{AuthError, AuthenticatedClientScheme, server::Version};
 use crate::{AuthenticationNextStep, AuthenticationResult, Realm, build_cookie};
@@ -23,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// only (ordinary realm users have none).
 async fn check_admin_totp(
     database: &dyn crate::database::Database,
+    throttle: &AccountThrottle,
     realm: &Realm,
     client: &AuthenticatedClientScheme,
     totp_code: Option<&str>,
@@ -62,8 +64,57 @@ async fn check_admin_totp(
     if totps.validate_token(code)? {
         Ok(None)
     } else {
+        // Counts against the account: otherwise a stolen password would leave the 6-digit
+        // code open to guessing.
+        throttle.record_failure(&realm.id, &client.username);
         Ok(Some(HttpResponse::Unauthorized().json("Invalid TOTP code")))
     }
+}
+
+/// Handles the login of an account whose password must be changed: asks for the new password,
+/// or, when it is provided, replaces the password. Returns the response to send instead of a
+/// session while the password is not changed.
+async fn handle_password_change(
+    database: &dyn crate::database::Database,
+    realm: &Realm,
+    client: &AuthenticatedClientScheme,
+    new_password: Option<&str>,
+) -> Result<Option<HttpResponse>, AuthError> {
+    let Some(new_password) = new_password else {
+        return Ok(Some(HttpResponse::Ok().json(AuthenticationResult {
+            session_id: None,
+            next_step: AuthenticationNextStep::ChangePassword,
+        })));
+    };
+    validate_password_strength(new_password)?;
+    // The new password must differ from the one just used to authenticate.
+    match database
+        .validate_userpass(&realm.id, &client.username, new_password)
+        .await
+    {
+        Err(AuthDbError::InvalidCredentials) => {}
+        Err(e) => return Err(e.into()),
+        Ok(_) => {
+            return Err(AuthError::BadRequest(
+                "the new password must differ from the current one".to_owned(),
+            ));
+        }
+    }
+    let mut userpass = database
+        .get_userpass(&realm.id, &client.username)
+        .await?
+        .ok_or_else(|| AuthError::Session("the userpass entry disappeared".to_owned()))?;
+    userpass.password_hash = hash_password_with_argon2(new_password)?;
+    userpass.password_input = None;
+    userpass.change_password = false;
+    database.update_userpass(&userpass).await?;
+    info!(
+        event = "auth.password.changed",
+        realm = %realm.id,
+        username = %client.username,
+        "password changed at login"
+    );
+    Ok(None)
 }
 
 pub async fn login(
@@ -71,6 +122,7 @@ pub async fn login(
     session_store: Data<Arc<dyn session::SessionStore>>,
     database: Data<Arc<dyn crate::database::Database>>,
     server_params: Data<Arc<ServerParams>>,
+    account_throttle: Data<Arc<AccountThrottle>>,
     req: HttpRequest,
     login_request: Json<LoginRequest>,
 ) -> Result<HttpResponse, AuthError> {
@@ -88,6 +140,7 @@ pub async fn login(
     // --- TOTP check ---
     if let Some(response) = check_admin_totp(
         database.get_ref().as_ref(),
+        account_throttle.get_ref().as_ref(),
         &realm,
         &authenticated_client,
         login_request.totp_code.as_deref(),
@@ -97,6 +150,21 @@ pub async fn login(
         return Ok(response);
     }
     // --- end TOTP check ---
+
+    // --- Forced password change: no session until the password is replaced ---
+    let change_required = req.extensions().contains::<PasswordChangeRequired>();
+    if change_required
+        && let Some(response) = handle_password_change(
+            database.get_ref().as_ref(),
+            &realm,
+            &authenticated_client,
+            login_request.new_password.as_deref(),
+        )
+        .await?
+    {
+        return Ok(response);
+    }
+    // --- end forced password change ---
 
     // Fetch roles and extra claims from the userpass record (if authenticated via
     // username/password). For non-userpass auth schemes (JWT, mTLS), both are empty
@@ -134,6 +202,10 @@ pub async fn login(
     session_store
         .upsert_session(&session_id, &realm, &authenticated_client, &cookie_string)
         .await?;
+
+    if authenticated_client.auth_scheme == crate::AuthScheme::UsernamePassword {
+        account_throttle.record_success(&realm.id, &authenticated_client.username);
+    }
 
     debug!(
         "successfully authenticated user '{}' and created session with ID '{}'",

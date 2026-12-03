@@ -96,6 +96,11 @@ server_ca_chain = "/etc/cosmian/dev/dev.ca.pem"
 backend = "sqlite"
 connection_url = "sqlite::memory:"
 TOML
+  # The super admin 'admin' takes its password from this variable; without it, a random
+  # password is generated and written once to the container log.
+  if [ -n "''${AUTH_BOOTSTRAP_ADMIN_PASSWORD:-}" ]; then
+    printf '\n[bootstrap_admin]\npassword_env = "AUTH_BOOTSTRAP_ADMIN_PASSWORD"\n' >> "$DEV_DIR/auth_verifier.toml"
+  fi
   CONF_PATH="$DEV_DIR/auth_verifier.toml"
 fi
 

@@ -23,10 +23,15 @@ pub mod helpers;
 mod jwt_tests;
 
 mod logging;
+
+mod login_protection_tests;
 pub use logging::init_test_logging;
 
 mod params;
-pub use params::{get_default_server_params, get_default_server_params_with_certify};
+pub use params::{
+    TEST_BOOTSTRAP_ADMIN_PASSWORD, get_default_server_params,
+    get_default_server_params_with_certify,
+};
 
 mod sessions_api;
 

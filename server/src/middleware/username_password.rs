@@ -26,9 +26,19 @@ use zeroize::Zeroizing;
 
 use crate::{
     AuthenticatedClientScheme,
-    database::Database,
+    database::{AuthDbError, Database},
+    middleware::AccountThrottle,
     models::{AuthScheme, Realm},
 };
+
+/// Inserted in the request extensions next to the [`AuthenticatedClientScheme`] when the
+/// password is right but must be changed first. The authenticated client is not allowed a
+/// session yet: the `/login` handler turns this into a `ChangePassword` step and issues the
+/// session only once a new password is set. Any handler that reads the
+/// [`AuthenticatedClientScheme`] of this middleware must refuse the request while this marker
+/// is present.
+#[derive(Debug, Clone, Copy)]
+pub struct PasswordChangeRequired;
 
 /// `UsernamePasswordAuth` is an Actix web middleware for HTTP Basic Authentication
 ///
@@ -40,6 +50,8 @@ use crate::{
 pub struct UsernamePasswordAuth {
     /// The database used to validate username/password pairs
     database: Arc<dyn Database>,
+    /// Per-account backoff on failed attempts
+    throttle: Arc<AccountThrottle>,
 }
 
 impl UsernamePasswordAuth {
@@ -47,9 +59,10 @@ impl UsernamePasswordAuth {
     ///
     /// # Arguments
     /// * `database` - The database instance implementing the `Database` trait
+    /// * `throttle` - The per-account throttle shared with the other login paths
     #[must_use]
-    pub fn new(database: Arc<dyn Database>) -> Self {
-        Self { database }
+    pub fn new(database: Arc<dyn Database>, throttle: Arc<AccountThrottle>) -> Self {
+        Self { database, throttle }
     }
 }
 
@@ -73,6 +86,7 @@ where
         ok(UsernamePasswordMiddleware {
             service: Rc::new(service),
             database: self.database.clone(),
+            throttle: self.throttle.clone(),
         })
     }
 }
@@ -86,6 +100,8 @@ pub struct UsernamePasswordMiddleware<S> {
     service: Rc<S>,
     /// The database for validating credentials
     database: Arc<dyn Database>,
+    /// Per-account backoff on failed attempts
+    throttle: Arc<AccountThrottle>,
 }
 
 /// Implementation of the Service trait for request processing
@@ -114,6 +130,7 @@ where
         trace!("UsernamePassword Middleware: Processing incoming request for authentication");
         let service = self.service.clone();
         let database = self.database.clone();
+        let throttle = self.throttle.clone();
         Box::pin(async move {
             // Skip if already authenticated.
             if req.extensions().contains::<AuthenticatedClientScheme>() {
@@ -147,38 +164,47 @@ where
                         return Ok(res.map_into_left_body());
                     };
 
+                    if let Err(retry_after) = throttle.check(&realm.id, &username) {
+                        warn!(
+                            event = "auth.login.throttled",
+                            realm = %realm.id,
+                            username = %username,
+                            "login refused: too many failed attempts on this account"
+                        );
+                        return Ok(req
+                            .into_response(
+                                HttpResponse::TooManyRequests()
+                                    .insert_header((
+                                        "Retry-After",
+                                        retry_after.as_secs().saturating_add(1).to_string(),
+                                    ))
+                                    .body("Too many failed attempts — try again later."),
+                            )
+                            .map_into_right_body());
+                    }
+
                     match database
                         .validate_userpass(&realm.id, &username, &password)
                         .await
                     {
-                        Ok(true) => {
-                            // TODO : Instead of using parameter defined allow_expired_passwords, never set change_password in the db
-                            if params.allow_expired_passwords {
-                                debug!(
-                                    "UsernamePassword: successfully authenticated client: {username}"
-                                );
-                                req.extensions_mut().insert(AuthenticatedClientScheme {
-                                    username,
-                                    auth_scheme: AuthScheme::UsernamePassword,
-                                });
-                                let res = service.call(req).await?;
-                                return Ok(res.map_into_left_body());
-                            }
-                            debug!("UsernamePassword: password expired for client: {username}");
-                            Ok(req
-                                .into_response(HttpResponse::Forbidden().body("Password expired"))
-                                .map_into_right_body())
-                        }
-                        Ok(false) => {
+                        Ok(must_change_password) => {
                             debug!("UsernamePassword: successfully authenticated user: {username}");
+                            let change_required =
+                                must_change_password && !params.allow_expired_passwords;
                             req.extensions_mut().insert(AuthenticatedClientScheme {
                                 username,
                                 auth_scheme: AuthScheme::UsernamePassword,
                             });
+                            if change_required {
+                                req.extensions_mut().insert(PasswordChangeRequired);
+                            }
                             let res = service.call(req).await?;
                             Ok(res.map_into_left_body())
                         }
                         Err(e) => {
+                            if matches!(e, AuthDbError::InvalidCredentials) {
+                                throttle.record_failure(&realm.id, &username);
+                            }
                             warn!(
                                 event = "auth.login.failure",
                                 realm = %realm.id,

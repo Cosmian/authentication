@@ -27,6 +27,9 @@ echo "Binary: $BIN"
 file "$BIN"
 otool -L "$BIN" || true
 
+# No database, private key, public test fixture or dev configuration may be shipped
+bash "$(dirname "${BASH_SOURCE[0]}")/check_package_contents.sh" "$MOUNT_POINT"
+
 echo "==========================================="
 echo "Smoke test PASSED for $DMG_FILE"
 echo "==========================================="

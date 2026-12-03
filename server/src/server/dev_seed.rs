@@ -54,7 +54,7 @@ pub(super) async fn seed_dev_realm_admin(
             username: seed.admin_username.clone(),
             password_hash: hashed,
             password_input: None,
-            change_password: true,
+            change_password: false,
             roles: Vec::new(),
             extra_claims: None,
         };

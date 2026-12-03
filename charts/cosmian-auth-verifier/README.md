@@ -76,6 +76,12 @@ through the API or the admin UI; see `server/documentation/docs/saml.md`.
 | `authVerifier.database.existingSecret` | `database-url`                |
 | `authVerifier.sessionStore.existingSecret` | `session-store-url`       |
 | `saml.existingSecret`                  | `tls.crt`, `tls.key` (RSA)    |
+| `authVerifier.bootstrapAdmin.existingSecret` | `password` (`secretKey`) — password of the super admin `admin`, 12 characters minimum |
+
+Without `authVerifier.bootstrapAdmin.existingSecret`, the server generates a random
+password for `admin` on the first start, writes it once to the pod log
+(`kubectl logs <pod> | grep "generated password"`) and requires it to be changed at the
+first login. There is no default password.
 
 ## Source files
 

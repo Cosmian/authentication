@@ -18,17 +18,19 @@
 #   auth_verifier /path/to/auth_verifier.spire.toml
 #
 # On first start the database is initialised with a super-admin account
-# (username "admin", password "change_me", realm "_"). That super-admin is what
-# you use to create AppRoles for your SPIRE servers (see "AppRole" note below).
+# (username "admin", realm "_"). Its password is the one of [bootstrap_admin]
+# below or, when that section is left out, a random one written once to the
+# server log. That super-admin is what you use to create AppRoles for your SPIRE
+# servers (see "AppRole" note below).
 #
 # ── AppRole ──────────────────────────────────────────────────────────────────
 # There is NOTHING to enable here for AppRole: the `/v1/auth/approle/login` and the
 # AppRole admin endpoints are always available. AppRoles (role_id + secret_id)
 # are created at RUNTIME by the super-admin via the admin API, e.g.:
 #
-#   # 1. Get an admin session cookie
+#   # 1. Get an admin session cookie (ADMIN_PASSWORD: the bootstrap password)
 #   curl -sk -c cookie.txt -X POST \
-#     -H "Authorization: Basic $(printf 'admin:change_me' | base64)" \
+#     -H "Authorization: Basic $(printf 'admin:%s' "$ADMIN_PASSWORD" | base64)" \
 #     -H 'Content-Type: application/json' -d '{}' \
 #     "https://<auth-verifier-host>:8443/login?realm=_"
 #   # 2. Create a role for a SPIRE server
@@ -77,8 +79,8 @@ host_port = 8443
 # ── TLS (required) ───────────────────────────────────────────────────────────
 # All three PEM files are mandatory. IMPORTANT: the server certificate's SANs
 # must include the host the KMS uses in its `vault_auth_verifier_url` (hostname
-# and/or IP). Replace the bundled self-signed test certificates below with your
-# own PKI in production.
+# and/or IP). The server refuses the public test certificates of the source tree
+# (`server/src/tests/certificates`): use your own PKI.
 #
 # NOTE ON JWT SIGNING: session JWTs (the JWKS the KMS validates tokens against)
 # are signed with an EC key. The key below is EC prime256v1 (P-256), so it is
@@ -109,6 +111,14 @@ server_ca_chain = "/etc/cosmian/auth-verifier/certs/auth.ca.pem"
 # [certificate_jwt_params]
 # cert_ec_private_key = "certificates/certify.key.pem"   # must be EC P-256
 # cert_ec_public_key  = "certificates/certify.pub.pem"
+
+# ── Bootstrap super admin ─────────────────────────────────────────────────────
+# Password of the super admin `admin` created on the first start (12 characters
+# minimum). Leave the section out to get a random password, written once to the
+# server log and to be changed at the first login. `password_env` keeps the
+# secret out of this file.
+[bootstrap_admin]
+password_env = "AUTH_BOOTSTRAP_ADMIN_PASSWORD"
 
 # ── Primary database (required to persist AppRoles) ──────────────────────────
 # Use a PERSISTENT database: AppRole role_ids and secret_ids are stored here and

@@ -1,8 +1,9 @@
 use crate::{
     AuthResult, AuthenticationNextStep,
     client::AuthClientScheme,
-    database::{APP_REALM_ADMIN_INITIAL_PASSWORD, APP_REALM_ADMIN_USERNAME},
+    database::APP_REALM_ADMIN_USERNAME,
     models::ADMIN_REALM,
+    tests::TEST_BOOTSTRAP_ADMIN_PASSWORD,
     tests::{
         helpers::{authenticate_as_admin, create_and_authenticate_realm_admin, is_http},
         start_default_test_server,
@@ -20,7 +21,7 @@ async fn test_login_without_totp_succeeds_normally() -> AuthResult<()> {
 
     let client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
 
     let (result, cookie) = client.login(ADMIN_REALM, None).await?;
@@ -46,7 +47,7 @@ async fn test_login_totp_required_when_no_code() -> AuthResult<()> {
 
     let admin = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
 
     // Login first so admin client has a valid session cookie
@@ -76,7 +77,7 @@ async fn test_login_totp_required_when_no_code() -> AuthResult<()> {
     // Now try to log in without providing a TOTP code
     let fresh_client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
     let (result, cookie) = fresh_client.login(ADMIN_REALM, None).await?;
 
@@ -112,7 +113,7 @@ async fn test_login_with_valid_totp_succeeds() -> AuthResult<()> {
 
     let admin = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
 
     // Establish admin session
@@ -142,7 +143,7 @@ async fn test_login_with_valid_totp_succeeds() -> AuthResult<()> {
     // Log in fresh with correct TOTP code
     let fresh_client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
     let login_token = totps.generate_current_token()?;
     let (result, cookie) = fresh_client.login(ADMIN_REALM, Some(login_token)).await?;
@@ -173,7 +174,7 @@ async fn test_login_with_invalid_totp_returns_error() -> AuthResult<()> {
 
     let admin = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
 
     // Establish admin session and enable TOTP
@@ -201,7 +202,7 @@ async fn test_login_with_invalid_totp_returns_error() -> AuthResult<()> {
     // Try to log in with a deliberately wrong TOTP code
     let fresh_client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
     let login_result = fresh_client
         .login(ADMIN_REALM, Some("000000".to_string()))
@@ -235,7 +236,7 @@ async fn test_login_after_totp_disabled_succeeds() -> AuthResult<()> {
 
     let admin = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
 
     // Establish admin session and enable TOTP
@@ -263,7 +264,7 @@ async fn test_login_after_totp_disabled_succeeds() -> AuthResult<()> {
     // Verify TOTP is required
     let fresh_client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
     let (step_check, _) = fresh_client.login(ADMIN_REALM, None).await?;
     assert!(

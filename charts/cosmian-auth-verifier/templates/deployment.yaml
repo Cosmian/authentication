@@ -126,6 +126,13 @@ spec:
                   name: {{ $ss.existingSecret | default (include "cosmian-auth-verifier.dbSecretName" .) }}
                   key: session-store-url
             {{- end }}
+            {{- if $av.bootstrapAdmin.existingSecret }}
+            - name: AUTH_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $av.bootstrapAdmin.existingSecret }}
+                  key: {{ $av.bootstrapAdmin.secretKey }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

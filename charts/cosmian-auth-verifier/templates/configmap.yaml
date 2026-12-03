@@ -18,9 +18,17 @@ data:
     allowed_origins = {{ toJson $av.allowedOrigins }}
     login_rate_limit_per_second = {{ $av.loginRateLimit.perSecond | int }}
     login_rate_limit_burst = {{ $av.loginRateLimit.burst | int }}
+    trusted_proxies = {{ toJson $av.trustedProxies }}
+    login_account_max_failures = {{ $av.loginAccountThrottle.maxFailures | int }}
+    login_account_backoff_max_seconds = {{ $av.loginAccountThrottle.backoffMaxSeconds | int }}
 
     [log]
     level = {{ $av.log.level | quote }}
+    {{- if $av.bootstrapAdmin.existingSecret }}
+
+    [bootstrap_admin]
+    password_env = "AUTH_BOOTSTRAP_ADMIN_PASSWORD"
+    {{- end }}
     {{- if $av.tls.enabled }}
 
     [tls_params]

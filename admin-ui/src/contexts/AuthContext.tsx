@@ -21,7 +21,7 @@ interface AuthState {
 interface AuthContextType extends AuthState {
     serverUrl: string;
     loading: boolean;
-    login: (username: string, password: string, totpCode?: string) => Promise<LoginResult>;
+    login: (username: string, password: string, totpCode?: string, newPassword?: string) => Promise<LoginResult>;
     logout: () => Promise<void>;
 }
 
@@ -104,9 +104,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }, [serverUrl, scheduleExpiry]);
 
     const login = useCallback(
-        async (username: string, password: string, totpCode?: string): Promise<LoginResult> => {
+        async (username: string, password: string, totpCode?: string, newPassword?: string): Promise<LoginResult> => {
             const body: LoginRequest = {
                 totp_code: totpCode ?? null,
+                ...(newPassword ? { new_password: newPassword } : {}),
             };
 
             try {
@@ -134,7 +135,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                     case "ChangePassword":
                         return {
                             status: "change_password",
-                            message: "Your password has expired. Contact a super admin to reset it via the Credentials page.",
+                            message: "Your password must be changed before you can sign in.",
                         };
 
                     case "Authenticated": {

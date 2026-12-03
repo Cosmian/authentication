@@ -39,6 +39,7 @@ chrono = { workspace = true }
 cosmian_logger = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+ipnet = { workspace = true }
 jsonwebtoken = { workspace = true, features = ["aws_lc_rs", "use_pem"] }
 openssl = { workspace = true, features = ["vendored"], optional = true }
 redis = { workspace = true }

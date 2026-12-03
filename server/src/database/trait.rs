@@ -1,4 +1,4 @@
-use crate::database::{AuthDbError, AuthDbResult, hash_password_with_argon2};
+use crate::database::{AuthDbError, AuthDbResult};
 use crate::models::{ADMIN_REALM, Admin, AuthScheme, Realm, UserPass};
 use crate::{RealmAuthParams, UsernamePasswordParams};
 use async_trait::async_trait;
@@ -6,7 +6,7 @@ use async_trait::async_trait;
 /// Another initializer (a replica starting at the same time) may insert a row between our
 /// existence check and our insert. A `Conflict` is success only if that row now exists:
 /// `create_admin` also reports `Conflict` when a different admin already owns the login.
-async fn conflict_is_ok_if_exists(
+pub(crate) async fn conflict_is_ok_if_exists(
     result: AuthDbResult<()>,
     exists: impl Future<Output = AuthDbResult<bool>>,
 ) -> AuthDbResult<()> {
@@ -88,8 +88,8 @@ pub struct K8sRole {
     pub bound_audiences: String,
 }
 
+/// Username of the super admin created on the first start (see `bootstrap_admin`).
 pub const APP_REALM_ADMIN_USERNAME: &str = "admin";
-pub const APP_REALM_ADMIN_INITIAL_PASSWORD: &str = "change_me";
 
 /// Database trait for authentication data storage
 #[async_trait]
@@ -99,16 +99,16 @@ pub trait Database: Send + Sync {
 
     // ===== Realm CRUD operations =====
 
-    /// Initialize the database with the application realm and the `remove_me` user
+    /// Initialize the database with the admin realm `_`. The super admin is created at
+    /// startup, once the `bootstrap_admin` settings are known.
     async fn initialize_db(&self) -> AuthDbResult<()> {
         // create the application realm if it doesn't exist
         if self.get_realm(ADMIN_REALM).await?.is_none() {
-            // create the application realm with the generated cookie key
             let app_realm = Realm {
                 id: ADMIN_REALM.to_string(),
                 auth_params: RealmAuthParams {
                     username_password_params: Some(UsernamePasswordParams {
-                        allow_expired_passwords: true,
+                        allow_expired_passwords: false,
                     }),
                     ..Default::default()
                 },
@@ -118,52 +118,6 @@ pub trait Database: Send + Sync {
             };
             conflict_is_ok_if_exists(self.create_realm(&app_realm).await, async {
                 Ok(self.get_realm(ADMIN_REALM).await?.is_some())
-            })
-            .await?;
-        }
-
-        // create the  entry in the userpass table
-        if self
-            .get_userpass(ADMIN_REALM, APP_REALM_ADMIN_USERNAME)
-            .await?
-            .is_none()
-        {
-            let app_user_pass = UserPass {
-                realm: ADMIN_REALM.to_string(),
-                username: APP_REALM_ADMIN_USERNAME.to_string(),
-                password_hash: hash_password_with_argon2(APP_REALM_ADMIN_INITIAL_PASSWORD)
-                    .map_err(|e| {
-                        AuthDbError::Init(format!(
-                            "failed to set the app admin initial password: {e}"
-                        ))
-                    })?,
-                password_input: None,
-                change_password: true,
-                roles: Vec::new(),
-                extra_claims: None,
-            };
-            conflict_is_ok_if_exists(self.create_userpass(&app_user_pass).await, async {
-                Ok(self
-                    .get_userpass(ADMIN_REALM, APP_REALM_ADMIN_USERNAME)
-                    .await?
-                    .is_some())
-            })
-            .await?;
-            // create the admin in the admin table
-            let admin = Admin {
-                id: APP_REALM_ADMIN_USERNAME.to_string(),
-                realms: vec![ADMIN_REALM.to_string()],
-                userpass: Some(APP_REALM_ADMIN_USERNAME.to_owned()),
-                jwt: None,
-                fido2: None,
-                digital_credentials: None,
-                client_certificate: None,
-                totp_enabled: None,
-                totp_secret: None,
-                totp_auth_url: None,
-            };
-            conflict_is_ok_if_exists(self.create_admin(&admin).await, async {
-                Ok(self.get_admin(APP_REALM_ADMIN_USERNAME).await?.is_some())
             })
             .await?;
         }
@@ -237,8 +191,27 @@ pub trait Database: Send + Sync {
     /// Read an admin by ID
     async fn get_admin(&self, id: &str) -> AuthDbResult<Option<Admin>>;
 
-    /// Update an existing admin
+    /// Update an existing admin, replacing its realm memberships with `admin.realms`.
+    ///
+    /// The change is atomic (no moment where the admin has none of its realms) and serialized
+    /// per admin. It still writes back whatever `admin` holds: a caller that only means to
+    /// change one realm or the login must use [`Self::add_admin_realm`],
+    /// [`Self::remove_admin_realm`] or [`Self::set_admin_userpass`], which cannot undo a
+    /// concurrent change of the rest of the admin.
     async fn update_admin(&self, admin: &Admin) -> AuthDbResult<()>;
+
+    /// Make an admin a member of a realm, leaving its other memberships untouched. Adding a
+    /// membership that exists is a no-op. `Conflict` when the admin or the realm no longer
+    /// exists.
+    async fn add_admin_realm(&self, admin_id: &str, realm_id: &str) -> AuthDbResult<()>;
+
+    /// Remove an admin's membership of one realm, leaving its other memberships untouched.
+    /// Removing a membership that does not exist is a no-op.
+    async fn remove_admin_realm(&self, admin_id: &str, realm_id: &str) -> AuthDbResult<()>;
+
+    /// Set or clear the `userpass` login of an admin, leaving everything else untouched.
+    /// `Conflict` when another admin already uses that login.
+    async fn set_admin_userpass(&self, admin_id: &str, userpass: Option<&str>) -> AuthDbResult<()>;
 
     /// Delete an admin by ID
     async fn delete_admin(&self, id: &str) -> AuthDbResult<()>;

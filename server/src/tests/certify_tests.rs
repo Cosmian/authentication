@@ -6,8 +6,9 @@
 use crate::{
     AuthError, AuthResult, AuthenticationNextStep, Realm,
     client::AuthClientScheme,
-    database::{APP_REALM_ADMIN_INITIAL_PASSWORD, APP_REALM_ADMIN_USERNAME},
+    database::APP_REALM_ADMIN_USERNAME,
     models::{ADMIN_REALM, PasswordInput, UserPass},
+    tests::TEST_BOOTSTRAP_ADMIN_PASSWORD,
     tests::{
         get_default_server_params, get_default_server_params_with_certify, helpers::test_realm,
         start_test_server,
@@ -65,7 +66,7 @@ fn decode_certificate_claims(certificate: &str) -> serde_json::Value {
 fn admin_scheme() -> AuthClientScheme {
     AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     }
 }
 
