@@ -371,7 +371,7 @@ pub async fn add_admin_to_realm(
         )));
     }
 
-    let mut admin = database
+    let admin = database
         .get_admin(&admin_id)
         .await?
         .ok_or_else(|| AuthError::BadRequest(format!("Admin '{}' not found", admin_id)))?;
@@ -385,16 +385,17 @@ pub async fn add_admin_to_realm(
         )));
     }
 
-    if !admin.realms.contains(&realm_id) {
-        admin.realms.push(realm_id.clone());
-        database.update_admin(&admin).await?;
-        info!(
-            "add_admin_to_realm: '{}' added admin '{}' to realm '{}'",
-            requester.id, admin_id, realm_id
-        );
-    }
+    // Only this membership is written: rewriting the admin's whole realm list from the copy
+    // read above would undo a concurrent change of its other memberships. The insert is
+    // idempotent, so it runs even when that copy already lists the realm: a concurrent removal
+    // may have happened since.
+    database.add_admin_realm(&admin_id, &realm_id).await?;
+    info!(
+        "add_admin_to_realm: '{}' made admin '{}' a member of realm '{}'",
+        requester.id, admin_id, realm_id
+    );
 
-    Ok(HttpResponse::Ok().json(admin))
+    Ok(HttpResponse::Ok().json(current_admin(&database, &admin_id).await?))
 }
 
 /// Revoke an admin's membership in a realm.
@@ -425,7 +426,7 @@ pub async fn remove_admin_from_realm(
         )));
     }
 
-    let mut admin = database
+    let admin = database
         .get_admin(&admin_id)
         .await?
         .ok_or_else(|| AuthError::BadRequest(format!("Admin '{}' not found", admin_id)))?;
@@ -437,15 +438,24 @@ pub async fn remove_admin_from_realm(
         )));
     }
 
-    let before = admin.realms.len();
-    admin.realms.retain(|r| r != &realm_id);
-    if admin.realms.len() < before {
-        database.update_admin(&admin).await?;
-        info!(
-            "remove_admin_from_realm: '{}' removed admin '{}' from realm '{}'",
-            requester.id, admin_id, realm_id
-        );
-    }
+    // Only this membership is deleted, unconditionally, for the same reasons as in
+    // `add_admin_to_realm`.
+    database.remove_admin_realm(&admin_id, &realm_id).await?;
+    info!(
+        "remove_admin_from_realm: '{}' removed admin '{}' from realm '{}'",
+        requester.id, admin_id, realm_id
+    );
 
-    Ok(HttpResponse::Ok().json(admin))
+    Ok(HttpResponse::Ok().json(current_admin(&database, &admin_id).await?))
+}
+
+/// The stored admin after a membership change, so the response shows concurrent changes too.
+async fn current_admin(
+    database: &Arc<dyn Database>,
+    admin_id: &str,
+) -> Result<crate::models::Admin, AuthError> {
+    database
+        .get_admin(admin_id)
+        .await?
+        .ok_or_else(|| AuthError::Conflict(format!("Admin '{admin_id}' was deleted meanwhile")))
 }

@@ -341,10 +341,44 @@ impl AuthClient {
         realm: &str,
         totp_code: Option<String>,
     ) -> AuthResult<(AuthenticationResult, Option<Cookie<'_>>)> {
+        self.login_request(
+            realm,
+            LoginRequest {
+                totp_code,
+                new_password: None,
+            },
+        )
+        .await
+    }
+
+    /// Same as [`Self::login`], for an account whose password must be changed: the server
+    /// answered `ChangePassword` to the plain login. The password is replaced by
+    /// `new_password` and the session is opened.
+    pub async fn login_with_new_password(
+        &self,
+        realm: &str,
+        totp_code: Option<String>,
+        new_password: String,
+    ) -> AuthResult<(AuthenticationResult, Option<Cookie<'_>>)> {
+        self.login_request(
+            realm,
+            LoginRequest {
+                totp_code,
+                new_password: Some(new_password),
+            },
+        )
+        .await
+    }
+
+    async fn login_request(
+        &self,
+        realm: &str,
+        request: LoginRequest,
+    ) -> AuthResult<(AuthenticationResult, Option<Cookie<'_>>)> {
         let user = self
             .post::<LoginRequest, AuthenticationResult>(
                 &format!("/login?realm={}", realm),
-                &LoginRequest { totp_code },
+                &request,
             )
             .await?;
         let cookie = self.get_cookie(&self.base_url)?;

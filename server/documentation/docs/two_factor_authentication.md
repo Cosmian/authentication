@@ -175,6 +175,7 @@ sequenceDiagram
 pub struct LoginRequest {
     pub public_key_pem: Option<String>,
     pub totp_code: Option<String>,       // Omit on first attempt; send on second
+    pub new_password: Option<String>,    // Send after ChangePassword; the TOTP code is checked first
 }
 
 pub enum AuthenticationNextStep {

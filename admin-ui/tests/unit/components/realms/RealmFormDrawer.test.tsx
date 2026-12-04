@@ -73,6 +73,37 @@ describe("RealmFormDrawer", () => {
         expect(screen.queryByText("TOTP (Two-Factor)")).not.toBeInTheDocument();
     });
 
+    it("should not let the admin realm allow expired passwords, and never send it as true", async () => {
+        const adminRealm: Realm = {
+            ...existingRealm,
+            id: "_",
+            auth_params: { ...existingRealm.auth_params, username_password_params: { allow_expired_passwords: true } },
+        };
+        const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify(adminRealm), { status: 200 }));
+        await act(async () => {
+            render(<RealmFormDrawer open={true} realm={adminRealm} onClose={vi.fn()} onSuccess={vi.fn()} />);
+        });
+        expect(await screen.findByRole("checkbox", { name: "Allow expired passwords" })).toBeDisabled();
+
+        await act(async () => {
+            fireEvent.change(screen.getByLabelText("Session Max Age (seconds)"), { target: { value: "7200" } });
+        });
+        const saveBtn = screen.getAllByRole("button", { name: "Save" });
+        await waitFor(() => expect(saveBtn[saveBtn.length - 1]).not.toBeDisabled());
+        await act(async () => {
+            fireEvent.click(saveBtn[saveBtn.length - 1]);
+        });
+
+        await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+        const sent = JSON.parse(fetchSpy.mock.calls[0][1]?.body as string) as Realm;
+        expect(sent.auth_params.username_password_params).toEqual({ allow_expired_passwords: false });
+    });
+
+    it("should still let another realm allow expired passwords", async () => {
+        render(<RealmFormDrawer open={true} realm={existingRealm} onClose={vi.fn()} onSuccess={vi.fn()} />);
+        expect(await screen.findByRole("checkbox", { name: "Allow expired passwords" })).toBeEnabled();
+    });
+
     it("should keep the stored TOTP settings of another realm when saving it", async () => {
         const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify(existingRealm), { status: 200 }));
         await act(async () => {

@@ -60,4 +60,4 @@ cargo test -p auth_verifier -- --nocapture
 cargo test -p auth_verifier -- tests::user_api::test_get_userpass_returns_empty_password --exact
 ```
 
-The test suite uses an in-memory SQLite database and embedded test TLS certificates (located in `src/tests/certificates/`). No external services are required.
+The test suite uses an in-memory SQLite database and embedded test TLS certificates (located in `src/tests/certificates/`: public, test-only keys that the server refuses outside development, see [Public Test Keys](documentation/docs/server_configuration.md#public-test-keys)). No external services are required.

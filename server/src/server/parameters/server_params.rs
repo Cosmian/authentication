@@ -97,6 +97,34 @@ pub struct ServerParams {
     /// When unset, that endpoint refuses every login. The admin realm `_` is refused.
     #[serde(default)]
     pub vault_userpass_realm: Option<String>,
+
+    /// IP addresses or CIDR ranges of the reverse proxies / BFFs allowed to tell the server the
+    /// real client address through `X-Forwarded-For`. The header is honoured only when the
+    /// connecting peer is listed here; from any other peer it is ignored. Empty (the default)
+    /// keys the per-IP login rate limit on the connecting peer.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+
+    /// Consecutive failed logins on one account (realm + username) before that account is
+    /// throttled, whatever the source IP (default: 5).
+    #[serde(default = "default_login_account_max_failures")]
+    pub login_account_max_failures: u32,
+
+    /// Upper bound, in seconds, of the exponential backoff applied to a throttled account
+    /// (default: 900). The backoff starts at one second.
+    #[serde(default = "default_login_account_backoff_max_seconds")]
+    pub login_account_backoff_max_seconds: u64,
+
+    /// Bootstrap super admin settings. Without it, a random password is generated and logged
+    /// once on the first start.
+    #[serde(default)]
+    pub bootstrap_admin: Option<BootstrapAdminParams>,
+
+    /// Allow the TLS, JWT and SAML keys and certificates of the source tree's test fixtures
+    /// (`server/src/tests/certificates`), which are public. By default the server refuses to
+    /// start with them. Development and tests only.
+    #[serde(default)]
+    pub insecure_allow_test_keys: bool,
 }
 
 fn default_login_rate_limit_per_second() -> u32 {
@@ -105,6 +133,79 @@ fn default_login_rate_limit_per_second() -> u32 {
 
 fn default_login_rate_limit_burst() -> u32 {
     10
+}
+
+fn default_login_account_max_failures() -> u32 {
+    5
+}
+
+fn default_login_account_backoff_max_seconds() -> u64 {
+    900
+}
+
+/// Minimum length of the bootstrap admin password and of any password set through the
+/// forced password change at login.
+pub const MIN_PASSWORD_LENGTH: usize = 12;
+
+/// The retired fixed initial password of the bootstrap super admin.
+pub const RETIRED_DEFAULT_PASSWORD: &str = "change_me";
+
+/// Checks the rules every operator-chosen or user-chosen password must follow.
+pub fn validate_password_strength(password: &str) -> crate::AuthResult<()> {
+    if password.chars().count() < MIN_PASSWORD_LENGTH {
+        return Err(crate::AuthError::BadRequest(format!(
+            "the password must be at least {MIN_PASSWORD_LENGTH} characters long"
+        )));
+    }
+    if password == RETIRED_DEFAULT_PASSWORD {
+        return Err(crate::AuthError::BadRequest(format!(
+            "the password must not be '{RETIRED_DEFAULT_PASSWORD}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Settings of the super admin `admin` created in the admin realm `_` on the first start.
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct BootstrapAdminParams {
+    /// Plain-text password of the bootstrap admin.
+    pub password: Option<String>,
+    /// Name of an environment variable that holds the password. Takes precedence over
+    /// `password`; keeps the secret out of the configuration file.
+    pub password_env: Option<String>,
+}
+
+// The server logs its configuration at startup: the password must not be part of it.
+impl std::fmt::Debug for BootstrapAdminParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapAdminParams")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("password_env", &self.password_env)
+            .finish()
+    }
+}
+
+impl BootstrapAdminParams {
+    /// The operator-provided password, if any. `Err` when the variable is unset or the
+    /// password is too weak.
+    pub fn resolve_password(&self) -> crate::AuthResult<Option<String>> {
+        let password = if let Some(env_name) = &self.password_env {
+            Some(std::env::var(env_name).map_err(|_| {
+                crate::AuthError::Init(format!(
+                    "bootstrap_admin: environment variable '{env_name}' (password_env) is not set"
+                ))
+            })?)
+        } else {
+            self.password.clone()
+        };
+        password
+            .map(|password| {
+                validate_password_strength(&password)
+                    .map(|()| password)
+                    .map_err(|e| crate::AuthError::Init(format!("bootstrap_admin: {e}")))
+            })
+            .transpose()
+    }
 }
 
 /// Parameters for seeding a realm-admin on first start in development mode.

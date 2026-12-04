@@ -145,6 +145,21 @@ pub async fn update_realm(
     // Ensure the ID in the path matches the ID in the payload
     realm.id = realm_id;
 
+    // The admin realm must keep refusing expired passwords, or the forced change of the
+    // bootstrap admin's password could be switched off.
+    if realm.id == crate::models::ADMIN_REALM
+        && realm
+            .auth_params
+            .username_password_params
+            .as_ref()
+            .is_some_and(|params| params.allow_expired_passwords)
+    {
+        return Err(AuthError::BadRequest(format!(
+            "the admin realm '{}' cannot allow expired passwords",
+            crate::models::ADMIN_REALM
+        )));
+    }
+
     check_saml_params(&mut realm, &server_params)?;
 
     info!(

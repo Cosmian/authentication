@@ -118,11 +118,13 @@ pub async fn create_userpass(
     // Auto-link: a credential created in the admin realm links to the admin record of the same
     // id, unless that record already has a login.
     if realm_id == ADMIN_REALM
-        && let Some(mut admin) = database.get_admin(&userpass.username).await?
+        && let Some(admin) = database.get_admin(&userpass.username).await?
         && admin.userpass.is_none()
     {
-        admin.userpass = Some(userpass.username.clone());
-        database.update_admin(&admin).await?;
+        // Only the login is written: the admin's realms may be changing concurrently.
+        database
+            .set_admin_userpass(&admin.id, Some(&userpass.username))
+            .await?;
     }
 
     info!(
@@ -261,10 +263,9 @@ pub async fn delete_userpass(
     // Auto-unlink: deleting a credential of the admin realm clears the login of every admin
     // record that referenced it.
     if realm == ADMIN_REALM {
-        for mut admin in admins_using_login(&database, &username).await? {
+        for admin in admins_using_login(&database, &username).await? {
             if admin.userpass.as_deref() == Some(&username) {
-                admin.userpass = None;
-                database.update_admin(&admin).await?;
+                database.set_admin_userpass(&admin.id, None).await?;
             }
         }
     }

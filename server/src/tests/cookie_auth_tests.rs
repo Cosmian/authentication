@@ -7,9 +7,10 @@
 use crate::{
     AuthError, AuthResult, AuthenticationNextStep,
     client::AuthClientScheme,
-    database::{APP_REALM_ADMIN_INITIAL_PASSWORD, APP_REALM_ADMIN_USERNAME},
+    database::APP_REALM_ADMIN_USERNAME,
     models::ADMIN_REALM,
     session::StaleSessionCollectorConfig,
+    tests::TEST_BOOTSTRAP_ADMIN_PASSWORD,
     tests::{start_default_test_server, start_test_server},
 };
 use cosmian_logger::info;
@@ -18,7 +19,7 @@ use tokio::time::{Duration, sleep};
 fn admin_scheme() -> AuthClientScheme {
     AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     }
 }
 

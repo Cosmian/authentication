@@ -1,7 +1,10 @@
 use crate::{
     AdminAuth, AppTokenExtract, AuthResult, AuthResultHelper, CookieAuthSameServer, ExtractRealm,
     InjectAdminRealm, UsernamePasswordAuth,
-    middleware::{EnsureAuth, JwksManager, JwtAuth, LoginRateLimit, require_super_admin},
+    middleware::{
+        AccountThrottle, EnsureAuth, JwksManager, JwtAuth, LoginRateLimit, parse_trusted_proxies,
+        require_super_admin,
+    },
     server::{
         endpoints::{
             add_admin_to_realm,
@@ -201,6 +204,40 @@ fn warn_on_shared_logins<'a>(kind: &str, logins: impl Iterator<Item = (&'a str, 
     }
 }
 
+/// Opens the database and prepares its first-start content: the admin realm `_`, which must
+/// refuse expired passwords, the bootstrap super admin, and the optional dev seed.
+async fn open_database(
+    params: &ServerParams,
+) -> AuthResult<(DatabaseParams, Arc<dyn crate::database::Database>)> {
+    let database_params = if let Some(ref db_params) = params.database_params {
+        db_params.clone()
+    } else {
+        DatabaseParams {
+            backend: DatabaseBackend::SQLite,
+            connection_url: "sqlite::auth_verifier.db".to_string(),
+            max_connections: 5,
+            min_connections: 1,
+            connect_timeout_secs: 5,
+            idle_timeout_secs: 300,
+            auto_init_schema: true,
+        }
+    };
+    let database = crate::database::create_database(&database_params).await?;
+    super::bootstrap_admin::enforce_admin_realm_password_change(database.as_ref()).await?;
+    super::bootstrap_admin::seed_bootstrap_admin(
+        database.as_ref(),
+        params.bootstrap_admin.as_ref(),
+    )
+    .await?;
+    warn_on_shared_admin_logins(database.as_ref()).await?;
+
+    // If a dev_seed config is present, ensure the seeded realm and realm-admin exist.
+    if let Some(seed) = &params.dev_seed {
+        super::dev_seed::seed_dev_realm_admin(database.as_ref(), seed).await?;
+    }
+    Ok((database_params, database))
+}
+
 /// Prepares the auth server with the given parameters and returns the server instance.
 /// This function is responsible for setting up the database, session store, and Actix app configuration.
 /// It does not start the server, allowing the caller to control when to run it.
@@ -213,6 +250,10 @@ async fn prepare_auth_verifier(
 ) -> AuthResult<(actix_web::dev::Server, Option<tokio::task::JoinHandle<()>>)> {
     // Determine the address to bind the server to.
     let address = format!("{}:{}", &params.host_name, params.host_port);
+
+    // Refuse the public test keys before anything else.
+    super::test_material::refuse_test_material(&params)?;
+    let trusted_proxies = parse_trusted_proxies(&params.trusted_proxies)?;
 
     // Check the SAML signing key before anything else, so a bad key stops the server
     // instead of failing the first SAML login.
@@ -229,27 +270,7 @@ async fn prepare_auth_verifier(
         ));
     }
 
-    let database_params = if let Some(ref db_params) = params.database_params {
-        db_params.clone()
-    } else {
-        DatabaseParams {
-            backend: DatabaseBackend::SQLite,
-            connection_url: "sqlite::auth_verifier.db".to_string(),
-            max_connections: 5,
-            min_connections: 1,
-            connect_timeout_secs: 5,
-            idle_timeout_secs: 300,
-            auto_init_schema: true,
-        }
-    };
-    let database = crate::database::create_database(&database_params).await?;
-    warn_on_shared_admin_logins(database.as_ref()).await?;
-
-    // If a dev_seed config is present, ensure the seeded realm and realm-admin exist.
-    if let Some(seed) = &params.dev_seed {
-        use crate::server::dev_seed::seed_dev_realm_admin;
-        seed_dev_realm_admin(database.as_ref(), seed).await?;
-    }
+    let (database_params, database) = open_database(&params).await?;
 
     let session_store_params = params
         .sessions_store_params
@@ -359,6 +380,18 @@ async fn prepare_auth_verifier(
         .transpose()?
         .map(Arc::new);
 
+    // Created once and shared by every worker: a limiter per worker would multiply the limits
+    // by the number of workers.
+    let login_rate_limit = LoginRateLimit::new(
+        params.login_rate_limit_per_second,
+        params.login_rate_limit_burst,
+        trusted_proxies,
+    );
+    let account_throttle = Arc::new(AccountThrottle::new(
+        params.login_account_max_failures,
+        params.login_account_backoff_max_seconds,
+    ));
+
     // Clone test server params for HttpServer closure
     let server_params = params.clone();
 
@@ -377,6 +410,8 @@ async fn prepare_auth_verifier(
             cert_jwt_config.clone(),
             cert_jwks_data.clone(),
             saml_state.clone(),
+            login_rate_limit.clone(),
+            account_throttle.clone(),
         )
     });
     let http_server = http_server
@@ -440,6 +475,8 @@ fn build_app(
     cert_jwt_config: Option<Arc<JwtTokenConfig>>,
     cert_jwks_data: Option<Arc<JwksData>>,
     saml_state: SamlScopeState,
+    login_rate_limit: LoginRateLimit,
+    account_throttle: Arc<AccountThrottle>,
 ) -> App<
     impl ServiceFactory<
         ServiceRequest,
@@ -455,11 +492,8 @@ fn build_app(
 
     // Per-IP rate limiter for the /login endpoint (see ServerParams::login_rate_limit_per_second
     // / login_rate_limit_burst). This limits brute-force credential-stuffing without impacting
-    // normal usage.
-    let login_rate_limit = LoginRateLimit::new(
-        server_params.login_rate_limit_per_second,
-        server_params.login_rate_limit_burst,
-    );
+    // normal usage. The per-account backoff (`account_throttle`) covers guessing spread over
+    // many addresses.
     #[cfg(feature = "saml")]
     let saml_rate_limit = login_rate_limit.clone();
     let vault_userpass_rate_limit = login_rate_limit.clone();
@@ -468,6 +502,7 @@ fn build_app(
     let app = App::new()
         .app_data(Data::new(server_params.clone()))
         .app_data(Data::new(database.clone()))
+        .app_data(Data::new(account_throttle.clone()))
         .app_data(Data::new(session_store.clone()))
         .app_data(Data::new(jwt_token_config.clone()))
         .app_data(Data::new(jwks_data.clone()))
@@ -489,7 +524,10 @@ fn build_app(
     let client_scope = web::scope("/login")
         .wrap(EnsureAuth::new(true, default_username.as_deref()))
         .wrap(JwtAuth::new(jwks_manager.clone()))
-        .wrap(UsernamePasswordAuth::new(database.clone()))
+        .wrap(UsernamePasswordAuth::new(
+            database.clone(),
+            account_throttle.clone(),
+        ))
         .wrap(ExtractRealm::new(database.clone()))
         .wrap(login_rate_limit)
         .wrap(Cors::permissive())

@@ -8,13 +8,11 @@
 use crate::{
     AuthError, AuthResult, AuthScheme, AuthenticationNextStep,
     client::{AuthClient, AuthClientScheme},
-    database::{
-        APP_REALM_ADMIN_INITIAL_PASSWORD, APP_REALM_ADMIN_USERNAME, Database, SqliteDatabase,
-    },
+    database::{APP_REALM_ADMIN_USERNAME, Database, SqliteDatabase},
     middleware::find_admin_for_claims,
     models::{ADMIN_REALM, ClientClaims},
     tests::{
-        TestsContext,
+        TEST_BOOTSTRAP_ADMIN_PASSWORD, TestsContext,
         helpers::{
             authenticate_as_admin, create_and_authenticate_realm_admin, create_userpass, is_http,
             login_realm_user, test_admin,
@@ -104,7 +102,7 @@ async fn test_realm_admin_cannot_change_the_2fa_of_other_admins() -> AuthResult<
     let step = login_step(
         &ctx,
         APP_REALM_ADMIN_USERNAME,
-        APP_REALM_ADMIN_INITIAL_PASSWORD,
+        TEST_BOOTSTRAP_ADMIN_PASSWORD,
         None,
     )
     .await?;
@@ -113,7 +111,7 @@ async fn test_realm_admin_cannot_change_the_2fa_of_other_admins() -> AuthResult<
     let step = login_step(
         &ctx,
         APP_REALM_ADMIN_USERNAME,
-        APP_REALM_ADMIN_INITIAL_PASSWORD,
+        TEST_BOOTSTRAP_ADMIN_PASSWORD,
         Some(code),
     )
     .await?;
@@ -504,7 +502,7 @@ async fn test_admin_records_do_not_expose_or_accept_2fa_secrets() -> AuthResult<
         let step = login_step(
             &ctx,
             APP_REALM_ADMIN_USERNAME,
-            APP_REALM_ADMIN_INITIAL_PASSWORD,
+            TEST_BOOTSTRAP_ADMIN_PASSWORD,
             None,
         )
         .await?;

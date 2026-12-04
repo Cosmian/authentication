@@ -35,6 +35,28 @@ host_port = 8443 # <REQUIRED>
 admin_ui_path = "/usr/share/auth_verifier/admin-ui"
 
 # -----------------------------------------------------------------------------
+# Login protection
+# -----------------------------------------------------------------------------
+# Sustained requests per second and burst allowed per client IP on POST /login.
+# login_rate_limit_per_second = 5
+# login_rate_limit_burst = 10
+
+# Behind a reverse proxy or a BFF (e.g. the Cosmian KMS), every user reaches the
+# server from the proxy's address. List the proxies (IP addresses or CIDR ranges)
+# allowed to forward the client address in `X-Forwarded-For`: the header is read
+# from these peers only and ignored from any other. The proxy must overwrite, not
+# append to, a header sent by its own clients. Empty: the per-IP limit applies
+# to the connecting peer.
+# trusted_proxies = ["10.0.0.0/8"]
+
+# After this many consecutive failed logins on one account (realm + username),
+# whatever the source IP, the account is throttled with an exponential backoff
+# (1 s, 2 s, 4 s ...) up to the maximum below. A successful login resets it.
+# The counters are kept in memory, per server instance.
+# login_account_max_failures = 5
+# login_account_backoff_max_seconds = 900
+
+# -----------------------------------------------------------------------------
 # Console logging
 # -----------------------------------------------------------------------------
 
@@ -44,6 +66,20 @@ admin_ui_path = "/usr/share/auth_verifier/admin-ui"
 # Target-qualified filters like "info,auth_verifier=debug" are also supported.
 # When omitted, defaults to "info". Can be overridden by the RUST_LOG env var.
 level = "info"
+
+# -----------------------------------------------------------------------------
+# Bootstrap super admin
+# -----------------------------------------------------------------------------
+# On the first start the server creates the super admin `admin` in the admin realm
+# `_`. There is no default password: set one here (at least 12 characters), or
+# leave this section out and the server generates a random one, writes it ONCE to
+# its log (`journalctl -u cosmian_auth_verifier`) and requires it to be changed at
+# the first login. Prefer `password_env` to keep the secret out of this file.
+# Ignored once an admin exists.
+
+# [bootstrap_admin]
+# password_env = "AUTH_BOOTSTRAP_ADMIN_PASSWORD"
+# password = "<at least 12 characters>"
 
 # -----------------------------------------------------------------------------
 # RBAC roles

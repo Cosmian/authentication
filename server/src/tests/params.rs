@@ -3,9 +3,13 @@ use std::{net::TcpListener, path::PathBuf};
 use crate::{
     AuthError, AuthResult,
     server::parameters::{
-        CertificateJwtParams, DatabaseBackend, DatabaseParams, ServerParams, TlsParams,
+        BootstrapAdminParams, CertificateJwtParams, DatabaseBackend, DatabaseParams, ServerParams,
+        TlsParams,
     },
 };
+
+/// Password of the super admin `admin` of the test servers.
+pub const TEST_BOOTSTRAP_ADMIN_PASSWORD: &str = "test-bootstrap-password";
 
 /// Allocates a free TCP port on `127.0.0.1` by asking the OS for an ephemeral
 /// port (`bind(":0")`), reading back the assigned port, and immediately releasing
@@ -89,6 +93,15 @@ pub fn get_default_server_params() -> AuthResult<ServerParams> {
         login_rate_limit_per_second: 5,
         login_rate_limit_burst: 10,
         vault_userpass_realm: None,
+        trusted_proxies: Vec::new(),
+        login_account_max_failures: 5,
+        login_account_backoff_max_seconds: 900,
+        bootstrap_admin: Some(BootstrapAdminParams {
+            password: Some(TEST_BOOTSTRAP_ADMIN_PASSWORD.to_owned()),
+            password_env: None,
+        }),
+        // The test servers use the public fixtures of `src/tests/certificates`.
+        insecure_allow_test_keys: true,
     };
 
     Ok(server_params)

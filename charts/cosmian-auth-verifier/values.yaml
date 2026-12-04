@@ -61,7 +61,9 @@ service:
 # re-encrypt to the HTTPS backend
 # (nginx.ingress.kubernetes.io/backend-protocol: "HTTPS") otherwise.
 # Either way the server sees the controller's IP, so the per-IP login rate
-# limit (authVerifier.loginRateLimit) is shared by all clients.
+# limit (authVerifier.loginRateLimit) is shared by all clients, unless the
+# controller is listed in authVerifier.trustedProxies and forwards the client
+# address in X-Forwarded-For.
 ingress:
   enabled: false
   className: ''
@@ -182,13 +184,36 @@ authVerifier:
   # -- Origins allowed to call the admin scopes cross-origin (same-origin when empty).
   allowedOrigins: []
 
-  # Keyed on the TCP peer IP (forwarded headers are ignored); each replica
-  # keeps its own counters.
+  # -- IP addresses or CIDR ranges of the reverse proxies / ingress controllers
+  # allowed to forward the client address in X-Forwarded-For. The header is read
+  # from these peers only and ignored from any other; the proxy must overwrite
+  # it rather than append to a client-supplied value.
+  trustedProxies: []
+
+  # Keyed on the TCP peer IP, or on the X-Forwarded-For client address when the
+  # peer is a trusted proxy; each replica keeps its own counters.
   loginRateLimit:
     # -- Sustained per-IP requests/second allowed on POST /login.
     perSecond: 5
     # -- Burst capacity above the sustained rate.
     burst: 10
+
+  # Per-account backoff on failed logins, whatever the source IP; each replica
+  # keeps its own counters.
+  loginAccountThrottle:
+    # -- Consecutive failures on one account (realm + username) before it is throttled.
+    maxFailures: 5
+    # -- Upper bound of the exponential backoff (1 s, 2 s, 4 s ...), in seconds.
+    backoffMaxSeconds: 900
+
+  bootstrapAdmin:
+    # -- Existing Secret holding the password (at least 12 characters) of the
+    # super admin `admin` created on the first start. When empty, a random
+    # password is generated, written once to the pod log, and must be changed
+    # at the first login.
+    existingSecret: ''
+    # -- Key of the password in that Secret.
+    secretKey: password
 
   tls:
     # -- Serve HTTPS. Disabling it is for development only and then requires

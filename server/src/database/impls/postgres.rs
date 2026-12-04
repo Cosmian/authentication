@@ -780,6 +780,14 @@ impl Database for PostgresDatabase {
             })
             .transpose()?;
 
+        let mut tx = self.pool.begin().await?;
+        // Serializes concurrent changes of this admin, including `add_admin_realm`, whose
+        // foreign-key check waits for this lock.
+        sqlx::query("SELECT id FROM admin WHERE id = $1 FOR UPDATE")
+            .bind(&admin.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
         // Update admin table
         sqlx::query(
             r#"
@@ -798,7 +806,7 @@ impl Database for PostgresDatabase {
         .bind(admin.totp_enabled)
         .bind(&admin.totp_secret)
         .bind(&admin.totp_auth_url)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             AuthDbError::from_insert_error(
@@ -814,7 +822,7 @@ impl Database for PostgresDatabase {
             "#,
         )
         .bind(&admin.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         // Insert new realm associations
@@ -823,14 +831,78 @@ impl Database for PostgresDatabase {
                 r#"
                 INSERT INTO admin_realms (admin_id, realm_id)
                 VALUES ($1, $2)
+                ON CONFLICT (admin_id, realm_id) DO NOTHING
                 "#,
             )
             .bind(&admin.id)
             .bind(realm_id)
-            .execute(&self.pool)
-            .await?;
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthDbError::from_reference_error(
+                    e,
+                    format!(
+                        "realm '{realm_id}' or admin '{}' no longer exists",
+                        admin.id
+                    ),
+                )
+            })?;
         }
 
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn add_admin_realm(&self, admin_id: &str, realm_id: &str) -> AuthDbResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO admin_realms (admin_id, realm_id)
+            VALUES ($1, $2)
+            ON CONFLICT (admin_id, realm_id) DO NOTHING
+            "#,
+        )
+        .bind(admin_id)
+        .bind(realm_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            AuthDbError::from_reference_error(
+                e,
+                format!("realm '{realm_id}' or admin '{admin_id}' no longer exists"),
+            )
+        })?;
+        Ok(())
+    }
+
+    async fn remove_admin_realm(&self, admin_id: &str, realm_id: &str) -> AuthDbResult<()> {
+        sqlx::query(
+            r#"
+            DELETE FROM admin_realms WHERE admin_id = $1 AND realm_id = $2
+            "#,
+        )
+        .bind(admin_id)
+        .bind(realm_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn set_admin_userpass(&self, admin_id: &str, userpass: Option<&str>) -> AuthDbResult<()> {
+        sqlx::query(
+            r#"
+            UPDATE admin SET userpass = $2 WHERE id = $1
+            "#,
+        )
+        .bind(admin_id)
+        .bind(userpass)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            AuthDbError::from_insert_error(
+                e,
+                format!("another admin already uses the login of admin '{admin_id}'"),
+            )
+        })?;
         Ok(())
     }
 

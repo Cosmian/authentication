@@ -441,6 +441,8 @@ Fix all clippy warnings before considering the task complete.
 | `tokenExpired` / JWT validation error                    | Feature `no_jwt_validation` disabled in prod       | Check configuration; check token TTL                 |
 | `gh` command hangs                                       | Interactive pager opened                           | Use `GH_PAGER=cat gh ...`                            |
 | Rocky Linux GLIBC compatibility error                    | Binary compiled against glibc > 2.34               | Ensure pkgs234 (glibc 2.34) stdenv is used in Nix   |
+| `refusing to start: … public test key(s)` at startup     | Config points at `server/src/tests/certificates/`  | Use real keys; dev/tests only: `insecure_allow_test_keys = true` |
+| `admin` / `change_me` login returns 401                  | No default password since #137                     | Set `[bootstrap_admin]`, or read the generated password in the log |
 
 ---
 

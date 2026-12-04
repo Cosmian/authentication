@@ -26,6 +26,7 @@ A fully commented sample configuration is provided in `auth_verifier.toml` at th
     - [Generating certificates](#generating-certificates)
   - [Session JWT Keys](#session-jwt-keys)
   - [Vault Userpass Login](#vault-userpass-login)
+  - [Login Protection](#login-protection)
   - [SAML Service Provider Key](#saml-service-provider-key)
   - [Primary Database](#primary-database)
     - [Redis](#redis)
@@ -34,6 +35,7 @@ A fully commented sample configuration is provided in `auth_verifier.toml` at th
   - [Forward Proxy](#forward-proxy)
   - [API Documentation (Swagger UI)](#api-documentation-swagger-ui)
   - [Initial Super Admin](#initial-super-admin)
+  - [Public Test Keys](#public-test-keys)
   - [Complete Example — Production (PostgreSQL + Redis)](#complete-example--production-postgresql--redis)
   - [Complete Example — Development (SQLite in-memory)](#complete-example--development-sqlite-in-memory)
   - [Realm Authentication Parameters](#realm-authentication-parameters)
@@ -156,6 +158,55 @@ vault_userpass_realm = "kv-users"
 | Key | Type | Required | Default |
 |-----|------|----------|---------|
 | `vault_userpass_realm` | `String` | No | `null` (login disabled) |
+
+---
+
+## Login Protection
+
+Two limits protect the login endpoints (`POST /login`, the SAML routes and the Vault userpass
+login) against password guessing.
+
+```toml
+# Per-IP limit (token bucket) on POST /login.
+login_rate_limit_per_second = 5
+login_rate_limit_burst      = 10
+
+# Reverse proxies / BFFs allowed to forward the client address in `X-Forwarded-For`
+# (IP addresses or CIDR ranges). Empty: the connecting peer is the client.
+trusted_proxies = ["10.0.0.0/8"]
+
+# Per-account backoff, whatever the source IP.
+login_account_max_failures        = 5
+login_account_backoff_max_seconds = 900
+```
+
+| Key | Type | Required | Default |
+|-----|------|----------|---------|
+| `login_rate_limit_per_second` | `u32` | No | `5` |
+| `login_rate_limit_burst` | `u32` | No | `10` |
+| `trusted_proxies` | `[String]` | No | `[]` |
+| `login_account_max_failures` | `u32` | No | `5` |
+| `login_account_backoff_max_seconds` | `u64` | No | `900` |
+
+**Per-IP limit.** The key is the connecting peer. Behind a reverse proxy, or a BFF such as the
+Cosmian KMS, every user then shares the proxy's address, and one client could exhaust the limit
+for all of them. List the proxy in `trusted_proxies`: when — and only when — the connecting peer
+is listed, the client is the first address, read from the right, of `X-Forwarded-For` that is not
+itself a listed proxy. From any other peer the header is ignored, so a client cannot choose its own
+bucket. The proxy must overwrite a `X-Forwarded-For` sent by its own clients (or append to it: the
+rightmost untrusted address is the one used). A header that is not a list of IP addresses is ignored.
+
+**Per-account backoff.** After `login_account_max_failures` consecutive failures on one account
+(realm + username, case-insensitive) — a wrong password, or a wrong TOTP code — further logins on that
+account are refused with `429` and a `Retry-After` header: for 1 second, then twice longer with each
+extra failure, up to `login_account_backoff_max_seconds`. The check precedes the password
+verification and also covers unknown usernames, so it reveals nothing about which accounts exist. A
+successful login resets the account.
+
+> The counters are in memory and **per server instance**: with several replicas, an account gets the
+> budget of each one. As with any lockout, an attacker who knows a username can keep that account
+> throttled (for at most `login_account_backoff_max_seconds` at a time); the per-IP limit bounds how
+> fast one source can do it.
 
 ---
 
@@ -350,7 +401,41 @@ The YAML schema is embedded at compile time from `server/documentation/openapi.y
 
 ## Initial Super Admin
 
-The initial super admin is not configurable: on first startup the server creates `admin` with the password `change_me` in realm `_`, and does not force a password change. Change it right after the first start, as shown in [Installation](installation.md#5-bootstrap-the-first-administrator).
+```toml
+[bootstrap_admin]
+# Name of an environment variable holding the password (takes precedence over `password`).
+password_env = "AUTH_BOOTSTRAP_ADMIN_PASSWORD"
+# Or the password itself — it then sits in the configuration file.
+# password = "<at least 12 characters>"
+```
+
+| Key | Type | Required | Default |
+|-----|------|----------|---------|
+| `bootstrap_admin.password_env` | `String` | No | — |
+| `bootstrap_admin.password` | `String` | No | — |
+
+On the first startup, the server creates the super admin `admin` in realm `_`. There is **no default
+password**: it is the `[bootstrap_admin]` one (at least 12 characters, not `change_me`; the server
+refuses to start with a weaker one), or, when the section is absent, a random one that is written
+**once** to the log and must be changed at the first login. The settings are ignored once an admin
+exists. See [Installation](installation.md#5-bootstrap-the-first-administrator).
+
+Realm `_` always refuses expired passwords: a database created by an earlier version, where it
+accepted them, is corrected at startup, and `PUT /admins/realms/_` with
+`allow_expired_passwords: true` answers `400`.
+
+---
+
+## Public Test Keys
+
+`server/src/tests/certificates` holds TLS, JWT and SAML keys whose private halves are public. The
+server **refuses to start** when `tls_params`, `session_jwt_params`, `certificate_jwt_params` or
+`saml_sp_params` point at them (they are recognised by fingerprint, whatever the file is called),
+unless the development-only flag below is set:
+
+```toml
+insecure_allow_test_keys = true   # NEVER in production
+```
 
 ---
 
@@ -405,6 +490,10 @@ exclusion_list = ["localhost", "127.0.0.1", "10.0.0.0/8"]
 host_name = "127.0.0.1"
 host_port = 8443
 default_username = "dev_admin"
+insecure_allow_test_keys = true   # the TLS keys below are the public test fixtures
+
+[bootstrap_admin]
+password = "dev-admin-password"
 
 [tls_params]
 server_private_key = "src/tests/certificates/ec/auth.server.key.pem"
@@ -457,7 +546,7 @@ For each realm you can configure:
 | `session_max_age_seconds` | `i64` | Maximum absolute session lifetime (seconds) |
 | `session_max_stale_age_seconds` | `i64` | Maximum idle time before a session expires (seconds) |
 | `auth_params.username_password_params` | Object | Enable username/password auth |
-| `auth_params.username_password_params.allow_expired_passwords` | `bool` | Allow login with an expired password (forces `ChangePassword` next step) |
+| `auth_params.username_password_params.allow_expired_passwords` | `bool` | `true`: an account flagged `change_password` logs in normally. `false` (always so for realm `_`): its login answers the `ChangePassword` next step and opens no session until it is repeated with `new_password` |
 | `auth_params.jwt_params` | Object | Enable JWT/OIDC authentication |
 | `auth_params.jwt_params.idp_params` | Array | One entry per trusted Identity Provider |
 | `auth_params.jwt_params.idp_params[].jwt_issuer_uri` | `String` | Expected `iss` claim value |

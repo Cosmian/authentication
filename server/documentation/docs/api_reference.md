@@ -91,17 +91,19 @@ Authenticate a client and issue a session cookie. The authentication method is d
 | JWT Bearer         | `Authorization: Bearer <jwt_token>`                |
 | Client Certificate | Client certificate in TLS handshake                |
 
-#### Request body (optional — for the TOTP code)
+#### Request body (optional — TOTP code, new password)
 
 ```json
 {
-  "totp_code": "482913"
+  "totp_code": "482913",
+  "new_password": "a-new-password"
 }
 ```
 
-| Field       | Type               | Description                          |
-| ----------- | ------------------ | ------------------------------------ |
-| `totp_code` | `String` \| `null` | TOTP verification code for 2FA step  |
+| Field          | Type               | Description                                                                                                  |
+| -------------- | ------------------ | ------------------------------------------------------------------------------------------------------------ |
+| `totp_code`    | `String` \| `null` | TOTP verification code for 2FA step                                                                          |
+| `new_password` | `String` \| `null` | New password, sent after the server answered `ChangePassword`. At least 12 characters, not `change_me`, different from the current password; otherwise `400`. |
 
 **Response — `200 OK`**
 
@@ -118,6 +120,10 @@ Set-Cookie header: `_ea_=<cookie_string>; HttpOnly; Secure; SameSite=Strict`
 | ------------ | ----------------------------------------------------------- | ----------------------------------------------------------- |
 | `next_step`  | `"Authenticated"` \| `"TotpRequired"` \| `"ChangePassword"` | What the client should do next                              |
 | `session_id` | `String` \| `null`                                          | UUID of the new session (only present when `Authenticated`) |
+
+**Response — `200 OK` with `"next_step": "ChangePassword"`** — the password is right but must be changed (`change_password` is set, and the realm does not allow expired passwords; realm `_` never does). **No session is opened** and no cookie is set. Re-submit the request, with the same credentials, with `new_password`: the password is replaced and the session opened. When TOTP applies, the code is checked first.
+
+**Response — `429 Too Many Requests`** — the per-IP limit, or the per-account backoff after repeated failures (with a `Retry-After` header), applies. See [Login Protection](server_configuration.md#login-protection).
 
 **Response — `401 Unauthorized`** — credentials invalid or missing.
 
@@ -830,17 +836,19 @@ List admins. A super admin gets every admin; a realm admin gets the admins whose
 
 ### `PUT /admins/{admin_id}/realms/{realm_id}`
 
-Add a realm to an admin's `realms` list.
+Add a realm to an admin's `realms` list. Only this membership is written, so concurrent calls changing the memberships of one admin all take effect.
 
-**Response — `200 OK`** — updated `Admin` object.
+**Response — `200 OK`** — the `Admin` object as stored after the change.
+
+**Response — `409 Conflict`** — the admin or the realm was deleted while the request ran.
 
 ---
 
 ### `DELETE /admins/{admin_id}/realms/{realm_id}`
 
-Remove a realm from an admin's `realms` list.
+Remove a realm from an admin's `realms` list. Only this membership is deleted, like in the `PUT` above.
 
-**Response — `200 OK`** — updated `Admin` object.
+**Response — `200 OK`** — the `Admin` object as stored after the change.
 
 ---
 
@@ -872,7 +880,7 @@ Create a username/password credential in a realm.
 | `username`         | `String`           | Credential username                                                                                                                            |
 | `password_hash`    | `String`           | Server-computed stored password hash (a PHC string). Ignored on input — use `password_input` instead. Always empty in responses.              |
 | `password_input`   | `object` \| absent | How to set the password: `{ "plaintext": "<password>" }`, hashed with Argon2id by the server before storage; or `{ "hashed": "<PHC string>" }`, stored as-is — for provisioning a credential without ever sending its plaintext to this server, and must use exactly this server's own Argon2id cost parameters (`m=65536,t=3,p=4`). Rejected with `400` if it doesn't parse as PHC, isn't `argon2id`, or its cost parameters don't match exactly. Required on create.                            |
-| `change_password`  | `bool`             | When `true`, the next login returns `"ChangePassword"` next step                                                                              |
+| `change_password`  | `bool`             | When `true`, the next login returns the `"ChangePassword"` next step (and opens no session) until the password is changed, unless the realm allows expired passwords |
 | `roles`            | `String[]`         | Optional, default `[]`. RBAC roles assigned to this user, emitted in the session JWT's `roles` claim.                                         |
 | `extra_claims`     | `object` \| `null` | Optional. Arbitrary extra claims merged into the session JWT on username/password login, and selectively exposed via [`POST /certify`](#post-certifyrealmrealm_id)'s `claims` field. Rejected with `400` if it also uses a reserved claim name, or if its serialized size exceeds 4 KiB. |
 

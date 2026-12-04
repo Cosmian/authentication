@@ -131,6 +131,8 @@ export type AuthenticationNextStep = "Authenticated" | "TotpRequired" | "ChangeP
 /** Login request body */
 export interface LoginRequest {
     totp_code?: string | null;
+    /** Sent after the server answered `ChangePassword`: replaces the password and opens the session. */
+    new_password?: string | null;
 }
 
 /** Authentication result from POST /login */
