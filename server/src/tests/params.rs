@@ -1,4 +1,8 @@
-use std::{net::TcpListener, path::PathBuf};
+use std::{
+    net::TcpListener,
+    path::PathBuf,
+    sync::atomic::{AtomicU16, Ordering},
+};
 
 use crate::{
     AuthError, AuthResult,
@@ -11,9 +15,15 @@ use crate::{
 /// Password of the super admin `admin` of the test servers.
 pub const TEST_BOOTSTRAP_ADMIN_PASSWORD: &str = "test-bootstrap-password";
 
-/// Allocates a free TCP port on `127.0.0.1` by asking the OS for an ephemeral
-/// port (`bind(":0")`), reading back the assigned port, and immediately releasing
-/// the listener.  The server is then bound to this port by actix-web.
+/// Test server ports. The range sits below the Linux (32768–60999) and macOS
+/// (49152–65535) ephemeral ranges, so neither `bind(":0")` nor the source port of
+/// a client connection can take a port between its allocation and the server bind.
+const FIRST_TEST_PORT: u16 = 20_000;
+const LAST_TEST_PORT: u16 = 32_000;
+static NEXT_TEST_PORT: AtomicU16 = AtomicU16::new(FIRST_TEST_PORT);
+
+/// Allocates a unique TCP port on `127.0.0.1` for one test server: each call takes
+/// the next port of the counter, and ports another process already holds are skipped.
 ///
 /// Using `127.0.0.1` (IPv4 only) instead of `localhost` avoids the dual-stack
 /// ambiguity where `localhost` may resolve to `::1` on some systems, causing the
@@ -22,15 +32,18 @@ pub const TEST_BOOTSTRAP_ADMIN_PASSWORD: &str = "test-bootstrap-password";
 /// The test TLS certificate carries `IP Address:127.0.0.1` as its SAN, so
 /// connecting to `https://127.0.0.1:<port>` will pass certificate verification.
 fn get_free_port() -> AuthResult<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| AuthError::Unexpected(format!("failed to allocate a free test port: {e}")))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| AuthError::Unexpected(format!("failed to read ephemeral port: {e}")))?
-        .port();
-    // Dropping `listener` releases the port; the OS will not immediately reassign
-    // it to another connection, so the TOCTOU window is negligible in test contexts.
-    Ok(port)
+    loop {
+        let port = NEXT_TEST_PORT.fetch_add(1, Ordering::Relaxed);
+        if port > LAST_TEST_PORT {
+            return Err(AuthError::Unexpected(format!(
+                "no free test port left in {FIRST_TEST_PORT}..={LAST_TEST_PORT}"
+            )));
+        }
+        // Skip ports already bound by another process on the runner.
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
 }
 
 fn certificates_dir() -> AuthResult<PathBuf> {
