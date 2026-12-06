@@ -7,7 +7,7 @@ use std::{
 use crate::{
     AuthError, AuthResult,
     server::parameters::{
-        BootstrapAdminParams, CertificateJwtParams, DatabaseBackend, DatabaseParams, ServerParams,
+        BootstrapAdminParams, CertificateCaParams, DatabaseBackend, DatabaseParams, ServerParams,
         TlsParams,
     },
 };
@@ -94,7 +94,7 @@ pub fn get_default_server_params() -> AuthResult<ServerParams> {
         proxy_params: None,
         // Use TLS keys for JWT by default in tests
         session_jwt_params: None,
-        certificate_jwt_params: None,
+        certificate_ca_params: None,
         saml_sp_params: None,
         sessions_store_params: None,
         stale_session_collector_config: None,
@@ -120,20 +120,14 @@ pub fn get_default_server_params() -> AuthResult<ServerParams> {
     Ok(server_params)
 }
 
-/// Same as [`get_default_server_params`] but with `certificate_jwt_params` configured, using
-/// the `auth.user1` EC keypair fixture — deliberately a *different* key from
-/// `auth.server.{key,cert}.pem` (used for the session JWT via `tls_params`), so tests can
-/// verify that certificates and session tokens are cryptographically isolated.
+/// Same as [`get_default_server_params`] but with `certificate_ca_params` configured, using the
+/// dedicated `certify-master` key fixture (distinct from the TLS and session JWT keys).
 pub fn get_default_server_params_with_certify() -> AuthResult<ServerParams> {
     let certificates_dir = certificates_dir()?;
     let mut server_params = get_default_server_params()?;
-    server_params.certificate_jwt_params = Some(CertificateJwtParams {
-        cert_ec_private_key: certificates_dir
-            .join("auth.user1.key.pem")
-            .to_string_lossy()
-            .to_string(),
-        cert_ec_public_key: certificates_dir
-            .join("auth.user1.cert.pem")
+    server_params.certificate_ca_params = Some(CertificateCaParams {
+        master_key: certificates_dir
+            .join("certify-master.key.pem")
             .to_string_lossy()
             .to_string(),
     });
@@ -141,7 +135,10 @@ pub fn get_default_server_params_with_certify() -> AuthResult<ServerParams> {
 }
 
 mod tests {
-    use crate::{AuthResult, server::parameters::ServerParams, tests::get_default_server_params};
+    use crate::{
+        AuthResult, certify::CertifyCa, server::parameters::ServerParams,
+        tests::get_default_server_params,
+    };
     use jsonwebtoken::AlgorithmFamily;
 
     #[test]
@@ -158,15 +155,14 @@ mod tests {
     }
 
     /// Guards against `auth_verifier.dev.toml` drifting out of sync with `ServerParams`:
-    /// it must parse, and its `certificate_jwt_params` keys must actually load — this is
+    /// it must parse, and its `certificate_ca_params` master key must actually load — this is
     /// the config new contributors copy first when trying out `/certify` locally.
     ///
-    /// Resolves the TOML's repo-root-relative key paths manually and loads them directly
-    /// (rather than calling `ServerParams::get_certificate_*_key`, which resolves paths
-    /// against the process's current working directory — mutating that process-wide for a
-    /// single test would risk flakiness under parallel test execution).
+    /// Resolves the TOML's repo-root-relative paths against the repo root rather than the
+    /// process's current working directory, which a single test must not mutate (tests run in
+    /// parallel).
     #[test]
-    fn test_dev_toml_certificate_jwt_params_loads() -> AuthResult<()> {
+    fn test_dev_toml_certificate_ca_params_loads() -> AuthResult<()> {
         // Paths in the TOML are relative to the repo root (documented invocation:
         // `cargo run -p auth_verifier -- server/auth_verifier.dev.toml` from `authentication/`).
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -178,19 +174,11 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to read {toml_path:?}: {e}"));
         let params: ServerParams =
             toml::from_str(&raw).unwrap_or_else(|e| panic!("failed to parse {toml_path:?}: {e}"));
-        let cert_params = params
-            .certificate_jwt_params
-            .expect("auth_verifier.dev.toml should configure [certificate_jwt_params]");
+        let ca_params = params
+            .certificate_ca_params
+            .expect("auth_verifier.dev.toml should configure [certificate_ca_params]");
 
-        let private_pem = std::fs::read_to_string(repo_root.join(&cert_params.cert_ec_private_key))
-            .unwrap_or_else(|e| panic!("failed to read cert_ec_private_key: {e}"));
-        let public_pem = std::fs::read_to_string(repo_root.join(&cert_params.cert_ec_public_key))
-            .unwrap_or_else(|e| panic!("failed to read cert_ec_public_key: {e}"));
-
-        jsonwebtoken::EncodingKey::from_ec_pem(private_pem.as_bytes())
-            .expect("cert_ec_private_key should be a valid EC private key PEM");
-        jsonwebtoken::DecodingKey::from_ec_pem(public_pem.as_bytes())
-            .expect("cert_ec_public_key should be a valid EC public key/certificate PEM");
+        CertifyCa::from_file(&repo_root.join(&ca_params.master_key).to_string_lossy())?;
         Ok(())
     }
 }

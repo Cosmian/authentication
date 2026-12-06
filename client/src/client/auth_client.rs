@@ -13,8 +13,8 @@ use crate::{
     dto::{
         AppAuthResponse, AppRoleDestroySecretIdRequest, AppRoleListRolesResponse,
         AppRoleRoleConfigResponse, AppRoleRoleIdResponse, AppRoleRoleRequest,
-        AppRoleSecretIdRequest, AppRoleSecretIdResponse, AppTokenLookupResponse,
-        DeleteSessionsRequest, GetSessionRequest, GetSessionsForClientsRequest,
+        AppRoleSecretIdRequest, AppRoleSecretIdResponse, AppTokenLookupResponse, CertifyRequest,
+        CertifyResponse, DeleteSessionsRequest, GetSessionRequest, GetSessionsForClientsRequest,
         GetSessionsForClientsResponse, K8sListRolesResponse, K8sLoginRequest,
         K8sRoleConfigResponse, K8sRoleRequest, SessionInfo, SessionsAction, TotpGenerateRequest,
         TotpGenerateResponse, TotpVerifyRequest, VaultUserpassLoginRequest, Version,
@@ -399,7 +399,25 @@ impl AuthClient {
     /// Fetch this server's SAML SP metadata XML for `realm_id` (`GET /saml/{realm_id}/metadata`),
     /// to import into the realm's IdP. The login and ACS endpoints are browser-only.
     pub async fn get_saml_metadata(&self, realm_id: &str) -> AuthResult<String> {
-        let url = format!("{}/saml/{}/metadata", self.base_url, realm_id);
+        self.get_text(&format!("/saml/{realm_id}/metadata")).await
+    }
+
+    /// Certify a P-384 verification key under the current session (`POST /certify`): returns
+    /// an X.509 certificate issued by the session realm's CA, and that CA.
+    pub async fn certify(&self, request: &CertifyRequest) -> AuthResult<CertifyResponse> {
+        self.post("/certify", request).await
+    }
+
+    /// Fetch the `/certify` CA certificate of `realm_id` (`GET /.well-known/certify-ca/{realm_id}`),
+    /// PEM: the realm's trust anchor.
+    pub async fn get_certify_ca(&self, realm_id: &str) -> AuthResult<String> {
+        self.get_text(&format!("/.well-known/certify-ca/{realm_id}"))
+            .await
+    }
+
+    /// GET `path` and return the response body as text, failing on a non-2xx status.
+    async fn get_text(&self, path: &str) -> AuthResult<String> {
+        let url = format!("{}{}", self.base_url, path);
         let response = self
             .client
             .get(&url)

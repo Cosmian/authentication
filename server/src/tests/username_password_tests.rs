@@ -760,9 +760,9 @@ async fn test_update_userpass_then_authenticate() -> AuthResult<()> {
     ctx.stop_server().await
 }
 
-/// `extra_claims` containing a reserved claim name (one `ClientClaims`/`CertificateClaims`
-/// already set themselves via a typed field) must be rejected at enrollment — never silently
-/// stored to later shadow that claim in an issued session JWT.
+/// `extra_claims` containing a reserved claim name (one `ClientClaims` already sets itself via a
+/// typed field) must be rejected at enrollment — never silently stored to later shadow that
+/// claim in an issued session JWT.
 #[actix_web::test]
 async fn test_create_userpass_rejects_reserved_extra_claim_name() -> AuthResult<()> {
     init_test_logging(None);

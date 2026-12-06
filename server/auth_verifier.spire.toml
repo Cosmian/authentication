@@ -106,11 +106,10 @@ server_ca_chain = "/etc/cosmian/auth-verifier/certs/auth.ca.pem"
 # ── Certificate signing key for POST /certify (optional) ──────────────────────
 # No fallback to [tls_params] here: certificates are always signed with a key
 # of their own, so they can never be presented back as a session cookie/token.
-# Without this section, /certify returns 500 and /.well-known/certificate-jwks.json
-# returns 404 — the rest of the server is unaffected.
-# [certificate_jwt_params]
-# cert_ec_private_key = "certificates/certify.key.pem"   # must be EC P-256
-# cert_ec_public_key  = "certificates/certify.pub.pem"
+# Without this section, /certify and /.well-known/certify-ca/{realm_id} return
+# 500 — the rest of the server is unaffected.
+# [certificate_ca_params]
+# master_key = "certificates/certify-master.key.pem"   # PKCS#8 P-384
 
 # ── Bootstrap super admin ─────────────────────────────────────────────────────
 # Password of the super admin `admin` created on the first start (12 characters

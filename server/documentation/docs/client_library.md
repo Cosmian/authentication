@@ -436,8 +436,9 @@ password unchanged while only updating `roles`/`change_password`.
 `extra_claims` are set by the realm admin at enrollment and merged into the session JWT's
 top-level claims on username/password login (see
 [`authentication_flows.md`](authentication_flows.md) for which auth schemes this applies
-to). They can be selectively copied into a `POST /certify` certificate by name — see
-[`api_reference.md`](api_reference.md#post-certifyrealmrealm_id).
+to). A claim named like a standard X.509 attribute (`email`, `serialNumber`, …) fills that
+attribute of a `POST /certify` certificate whose request lists it — see
+[`api_reference.md`](api_reference.md#post-certify) and `AuthClient::certify`.
 
 ```rust
 use serde_json::json;

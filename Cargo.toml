@@ -30,10 +30,12 @@ chrono = { version = "0.4", features = ["serde"] }
 cookie_store = "0.22.1"
 cosmian_logger = "0.8.1"
 futures = "0.3.31"
+hkdf = "0.12"
 hex = { version = "0.4.3", features = ["serde"] }
 ipnet = "2.12"
 jsonwebtoken = "10.3.0"
 openssl = { version = "0.10" }
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 pem = "3.0.6"
 redis = { version = "0.32.6", features = ["aio", "tokio-comp", "bb8"] }
 rand = { version = "0.9" }

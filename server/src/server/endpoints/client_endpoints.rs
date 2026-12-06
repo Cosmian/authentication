@@ -1,21 +1,23 @@
+use crate::certify::{CertifyCa, LeafIdentity};
 use crate::database::{AuthDbError, hash_password_with_argon2};
 use crate::middleware::{AccountThrottle, PasswordChangeRequired, find_admin_by_login};
-use crate::models::{
-    ADMIN_REALM, CertificateClaims, ClientClaims, LoginRequest, reject_reserved_claim_names,
-};
+use crate::models::{ADMIN_REALM, ClientClaims, LoginRequest};
 use crate::server::parameters::{ServerParams, validate_password_strength};
-use crate::session::{self, JwksData, JwtTokenConfig, issue_token, session_id_from_cookie_value};
-use crate::{AuthError, AuthenticatedClientScheme, server::Version};
+use crate::session::{self, JwksData, issue_token, session_id_from_cookie_value};
+use crate::{
+    AuthError, AuthenticatedClientScheme, CertifyRequest, CertifyResponse, server::Version,
+};
 use crate::{AuthenticationNextStep, AuthenticationResult, Realm, build_cookie};
 use actix_web::HttpMessage;
 use actix_web::http::header;
-use actix_web::web::{Data, Json};
+use actix_web::web::{Data, Json, Path};
 use actix_web::{HttpRequest, HttpResponse};
 use cosmian_logger::{debug, info};
-use jsonwebtoken::{Algorithm, Header, encode};
-use serde::{Deserialize, Serialize};
+use p384::pkcs8::DecodePublicKey;
+use rand_core::OsRng;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use x509_cert::spki::SubjectPublicKeyInfoOwned;
 
 /// Enforces the 2FA of the admin logging in, if it has one. Returns the response to send instead
 /// of a session when the code is missing or wrong.
@@ -243,47 +245,18 @@ pub async fn whoami(req: HttpRequest) -> Result<HttpResponse, AuthError> {
     Ok(HttpResponse::Ok().json(user_claims))
 }
 
-/// Request body for `POST /certify`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct CertifyRequest {
-    /// PEM-encoded public key to certify.
-    pub verification_key: String,
-
-    /// Names of the session's extra claims (set via `UserPass.extra_claims` at
-    /// enrollment) to copy into this certificate. Only claims both requested here and
-    /// present in the session are included — nothing is copied by default.
-    #[serde(default)]
-    pub claims: Vec<String>,
-
-    /// Omit `sub` (the authenticated username) from the certificate, for callers who
-    /// consider it sensitive. Only allowed when `claims` is non-empty — a certificate
-    /// must identify its holder by at least one claim, so it can't be both anonymous
-    /// and empty.
-    #[serde(default)]
-    pub exclude_sub: bool,
-}
-
-/// Response body for `POST /certify`.
-#[derive(Debug, Clone, Serialize)]
-pub struct CertifyResponse {
-    /// Compact JWS (`alg: ES256`) whose payload is a [`CertificateClaims`] object, signed
-    /// with the certificate signing key.
-    pub certificate: String,
-}
-
-/// Certifies a verification key under the identity of the currently authenticated session.
-///
-/// The certificate binds `realm_id`/`sub`/`auth_scheme` — taken from the session's own
-/// claims, never from the request body — to the caller-supplied key, and is signed with a
-/// certificate signing key entirely separate from the session JWT key so it can never be
-/// presented back as a session cookie/token.
-/// Maximum accepted length (bytes) for `verification_key`. Generous enough for any real
-/// public key or certificate chain PEM (even RSA-4096), while bounding the cost of embedding
-/// caller-supplied input into a signed certificate.
+/// Maximum accepted length (bytes) for `verification_key`, bounding the cost of parsing
+/// caller-supplied input.
 const MAX_VERIFICATION_KEY_LEN: usize = 8192;
 
+/// Certifies a P-384 verification key under the identity of the currently authenticated
+/// session, as an X.509 certificate issued by the realm's CA.
+///
+/// The realm and `sub` come from the session's own claims, never from the request body; the
+/// request only chooses which standard attributes to fill, each from the session extra claim
+/// of the same name. No proof of possession of the key is required.
 pub async fn certify(
-    cert_jwt_config: Data<Option<Arc<JwtTokenConfig>>>,
+    certify_ca: Data<Option<Arc<CertifyCa>>>,
     database: Data<Arc<dyn crate::database::Database>>,
     req: HttpRequest,
     body: Json<CertifyRequest>,
@@ -299,20 +272,20 @@ pub async fn certify(
             "verification_key must not exceed {MAX_VERIFICATION_KEY_LEN} bytes"
         )));
     }
-    if !verification_key.starts_with("-----BEGIN ") || !verification_key.contains("-----END ") {
-        return Err(AuthError::BadRequest(
-            "verification_key must be a PEM-encoded key or certificate".to_string(),
-        ));
-    }
-    // Defense in depth against duplicate JWT Claim Names (RFC 7519 §4): enrollment already
-    // rejects a reserved name in `extra_claims`, but a row provisioned before that check
-    // existed could still carry one, and `CertificateClaims` flattens `extra` after every
-    // typed field with no deduplication against them — a colliding name here is emitted a
-    // second time in the certificate, with the caller-supplied value last.
-    reject_reserved_claim_names(body.claims.iter())?;
-    let cert_jwt_config = cert_jwt_config.get_ref().as_ref().ok_or_else(|| {
+
+    let certify_ca = certify_ca.get_ref().as_ref().ok_or_else(|| {
         AuthError::Config("certificate signing is not configured on this server".to_string())
     })?;
+
+    let spki = p384::PublicKey::from_public_key_pem(verification_key)
+        .ok()
+        .and_then(|key| SubjectPublicKeyInfoOwned::from_key(key).ok())
+        .ok_or_else(|| {
+            AuthError::BadRequest(
+                "verification_key must be a PEM P-384 public key (SubjectPublicKeyInfo)"
+                    .to_string(),
+            )
+        })?;
 
     let claims = req
         .extensions()
@@ -324,10 +297,9 @@ pub async fn certify(
         .registered
         .sub
         .ok_or_else(|| AuthError::Session("no subject in session claims".to_string()))?;
-    let auth_scheme = claims
-        .private
-        .auth_scheme
-        .ok_or_else(|| AuthError::Session("no auth scheme in session claims".to_string()))?;
+    let auth_scheme = claims.private.auth_scheme.ok_or_else(|| {
+        AuthError::Session("no authentication scheme in session claims".to_string())
+    })?;
     let realm_id = claims
         .private
         .realm_id
@@ -340,47 +312,22 @@ pub async fn certify(
         .await?
         .ok_or_else(|| AuthError::Session(format!("realm '{realm_id}' no longer exists")))?;
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| {
-            AuthError::Unexpected(format!("System time error when issuing certificate: {e}"))
-        })?
-        .as_secs() as i64;
+    let ttl = u64::try_from(realm.certificate_max_age_seconds)
+        .map(Duration::from_secs)
+        .map_err(|_| {
+            AuthError::Config(format!(
+                "realm '{realm_id}' has a negative certificate_max_age_seconds"
+            ))
+        })?;
 
-    // Only claims both explicitly requested and present in the session are copied —
-    // nothing is included by default, and requesting an absent claim is not an error
-    // on its own (it simply contributes nothing to `extra`).
-    let extra: std::collections::HashMap<String, serde_json::Value> = body
-        .claims
-        .iter()
-        .filter_map(|name| claims.extra.get(name).map(|v| (name.clone(), v.clone())))
-        .collect();
+    let identity = LeafIdentity::new(&body, sub, auth_scheme, &claims.extra, &spki)?;
+    let realm_ca = certify_ca.realm_ca(&realm.id)?;
+    let certificate = realm_ca.issue(&mut OsRng, spki, &identity, ttl)?;
 
-    // A certificate must identify its holder by at least one claim: `exclude_sub` is
-    // only honored when the requested/present intersection actually yielded something,
-    // not merely when the request listed names — an all-absent `claims` list must not
-    // silently produce a certificate with neither `sub` nor any extra claim.
-    if body.exclude_sub && extra.is_empty() {
-        return Err(AuthError::BadRequest(
-            "exclude_sub requires at least one requested claim in 'claims' to actually be present in the session — a certificate cannot be both anonymous and empty".to_string(),
-        ));
-    }
-
-    let cert_claims = CertificateClaims {
-        realm_id,
-        sub: if body.exclude_sub { None } else { Some(sub) },
-        auth_scheme,
-        verification_key: verification_key.to_string(),
-        iat: now,
-        exp: now + realm.certificate_max_age_seconds,
-        extra,
-    };
-
-    let header = Header::new(Algorithm::ES256);
-    let certificate = encode(&header, &cert_claims, &cert_jwt_config.encoding_key)
-        .map_err(|e| AuthError::Unexpected(format!("Failed to issue certificate: {e}")))?;
-
-    Ok(HttpResponse::Ok().json(CertifyResponse { certificate }))
+    Ok(HttpResponse::Ok().json(CertifyResponse {
+        certificate,
+        ca_certificate: realm_ca.certificate_pem()?,
+    }))
 }
 
 pub async fn version_endpoint(_req: HttpRequest) -> Result<HttpResponse, AuthError> {
@@ -406,20 +353,32 @@ pub async fn jwks_well_known(jwks: Data<Arc<JwksData>>) -> Result<HttpResponse, 
         .json(&jwks.0))
 }
 
-/// Returns the JWKS (JSON Web Key Set) for the certificate signing key used by `POST /certify`.
-/// Deliberately a separate document from `/.well-known/jwks.json` — see [`certify`].
-/// Served at `/.well-known/certificate-jwks.json`.
-pub async fn certificate_jwks_well_known(
-    cert_jwks: Data<Option<Arc<JwksData>>>,
+/// Returns the self-signed certificate of a realm's `/certify` CA, PEM: the trust anchor a
+/// relying party pins for the realm. Served at
+/// `/.well-known/certify-ca/{realm_id}`.
+pub async fn certify_ca(
+    certify_ca: Data<Option<Arc<CertifyCa>>>,
+    database: Data<Arc<dyn crate::database::Database>>,
+    realm_id: Path<String>,
 ) -> Result<HttpResponse, AuthError> {
-    match cert_jwks.get_ref() {
-        Some(jwks) => Ok(HttpResponse::Ok()
-            .insert_header(("Cache-Control", "public, max-age=3600"))
-            .json(&jwks.0)),
-        None => Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "errors": ["certificate signing is not configured on this server"]
-        }))),
-    }
+    let certify_ca = certify_ca.get_ref().as_ref().ok_or_else(|| {
+        AuthError::Config("certificate signing is not configured on this server".to_string())
+    })?;
+
+    let realm_id = realm_id.into_inner();
+
+    // The CA is derived from the stored ID: a lookup that ignores case (MySQL) must not
+    // derive a CA per spelling.
+    let Some(realm) = database.get_realm(&realm_id).await? else {
+        return Ok(HttpResponse::NotFound().json(serde_json::json!({
+            "errors": [format!("realm '{realm_id}' not found")]
+        })));
+    };
+
+    Ok(HttpResponse::Ok()
+        .content_type("application/pem-certificate-chain")
+        .insert_header(("Cache-Control", "public, max-age=3600"))
+        .body(certify_ca.realm_ca(&realm.id)?.certificate_pem()?))
 }
 
 /// Serve the raw OpenAPI 3.1 schema (YAML), embedded at compile time.

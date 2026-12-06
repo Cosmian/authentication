@@ -72,11 +72,20 @@ through the API or the admin UI; see `server/documentation/docs/saml.md`.
 | `authVerifier.tls.existingSecret`      | `tls.crt`, `tls.key`, `ca.crt` (`caKey`) |
 | `authVerifier.tls.clientCaSecret`      | `ca.crt` (`clientCaKey`)      |
 | `authVerifier.sessionJwt.existingSecret` | `tls.crt`, `tls.key` (EC P-256) |
-| `authVerifier.certificateJwt.existingSecret` | `tls.crt`, `tls.key` (EC P-256) |
+| `authVerifier.certifyCa.existingSecret` | `tls.key` (PKCS#8 P-384)      |
 | `authVerifier.database.existingSecret` | `database-url`                |
 | `authVerifier.sessionStore.existingSecret` | `session-store-url`       |
 | `saml.existingSecret`                  | `tls.crt`, `tls.key` (RSA)    |
 | `authVerifier.bootstrapAdmin.existingSecret` | `password` (`secretKey`) — password of the super admin `admin`, 12 characters minimum |
+
+The `/certify` master key must stay stable: every replica derives the realm CAs from it, and
+replacing it replaces every realm's CA. Create it once by hand, one per environment, rather
+than with cert-manager, whose renewals can rotate the key:
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp384r1 -out certify-master.key.pem
+kubectl create secret generic auth-certify-master --from-file=tls.key=certify-master.key.pem
+```
 
 Without `authVerifier.bootstrapAdmin.existingSecret`, the server generates a random
 password for `admin` on the first start, writes it once to the pod log

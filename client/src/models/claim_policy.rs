@@ -5,24 +5,21 @@ use serde_json::Value;
 
 use crate::{AuthError, AuthResult, AuthScheme};
 
-use super::certificate_claims::CertificateClaims;
 use super::client_claims::{
     AuthPrivateClaims, AuthorizationClaims, ClientClaims, RegisteredClaims,
 };
 
-/// The set of claim names `ClientClaims` and `CertificateClaims` can emit through their typed
-/// fields, computed once by serializing a fully-populated instance of each — every optional
-/// field set to `Some`, so `skip_serializing_if` doesn't hide a name from this set — rather
-/// than transcribed by hand into a separate list. A hand-maintained list drifts: it has to be
-/// remembered on every new typed field, and nothing catches the omission.
+/// The set of claim names `ClientClaims` emits through its typed fields, computed once by
+/// serializing a fully-populated instance — every optional field set to `Some`, so
+/// `skip_serializing_if` doesn't hide a name from this set — rather than transcribed by hand
+/// into a separate list. A hand-maintained list drifts: it has to be remembered on every new
+/// typed field, and nothing catches the omission.
 ///
-/// Both `ClientClaims.extra` (merged into session JWTs) and `CertificateClaims.extra`
-/// (populated from a session's extra claims via `/certify`) flatten their `extra` map after
-/// every typed field with no deduplication against them, so a colliding key is emitted a
-/// *second* time rather than overwritten — this deployment's own JWT decoder rejects the
-/// resulting duplicate-key token, but a relying party using a "last duplicate wins" JSON
-/// parser (the majority outside Rust/serde) would read the caller-supplied value instead of
-/// this server's own.
+/// `ClientClaims.extra` (merged into session JWTs) is flattened after every typed field with no
+/// deduplication against them, so a colliding key is emitted a *second* time rather than
+/// overwritten — this deployment's own JWT decoder rejects the resulting duplicate-key token,
+/// but a relying party using a "last duplicate wins" JSON parser (the majority outside
+/// Rust/serde) would read the caller-supplied value instead of this server's own.
 fn reserved_claim_names() -> &'static HashSet<String> {
     static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
     NAMES.get_or_init(|| {
@@ -46,19 +43,7 @@ fn reserved_claim_names() -> &'static HashSet<String> {
             extra: HashMap::new(),
         };
 
-        let certificate_claims_sample = CertificateClaims {
-            realm_id: String::new(),
-            sub: Some(String::new()),
-            auth_scheme: AuthScheme::UsernamePassword,
-            verification_key: String::new(),
-            iat: 0,
-            exp: 0,
-            extra: HashMap::new(),
-        };
-
-        let mut names = object_keys(&client_claims_sample);
-        names.extend(object_keys(&certificate_claims_sample));
-        names
+        object_keys(&client_claims_sample)
     })
 }
 
@@ -70,8 +55,8 @@ fn object_keys<T: serde::Serialize>(value: &T) -> HashSet<String> {
     }
 }
 
-/// Reject any claim name that would collide with a claim `ClientClaims` or `CertificateClaims`
-/// set themselves via their typed fields — see [`reserved_claim_names`] for why this matters.
+/// Reject any claim name that would collide with a claim `ClientClaims` sets itself via its
+/// typed fields — see [`reserved_claim_names`] for why this matters.
 pub fn reject_reserved_claim_names<'a>(
     names: impl IntoIterator<Item = &'a String>,
 ) -> AuthResult<()> {
@@ -122,22 +107,8 @@ mod tests {
 
     #[test]
     fn rejects_every_registered_and_private_claim_name() {
-        // Covers both names the reviewed suggestion got wrong: "as_as" (it wrote "as_scheme")
-        // and "auth_scheme" (missing from its list entirely).
         for name in [
-            "iss",
-            "sub",
-            "aud",
-            "exp",
-            "nbf",
-            "iat",
-            "jti",
-            "roles",
-            "as_as",
-            "as_rid",
-            "realm_id",
-            "auth_scheme",
-            "verification_key",
+            "iss", "sub", "aud", "exp", "nbf", "iat", "jti", "roles", "as_as", "as_rid",
         ] {
             let names = [name.to_string()];
             let err = reject_reserved_claim_names(names.iter())
@@ -153,19 +124,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "as_as",
-                "as_rid",
-                "aud",
-                "auth_scheme",
-                "exp",
-                "iat",
-                "iss",
-                "jti",
-                "nbf",
-                "realm_id",
-                "roles",
-                "sub",
-                "verification_key",
+                "as_as", "as_rid", "aud", "exp", "iat", "iss", "jti", "nbf", "roles", "sub",
             ]
         );
     }

@@ -6,6 +6,9 @@ pub struct Version {
     pub version: String,
 }
 
+mod certify;
+pub use certify::{CertAttribute, CertifyRequest, CertifyResponse};
+
 mod sessions;
 pub use sessions::{
     DeleteSessionsRequest, GetSessionRequest, GetSessionsForClientsRequest,

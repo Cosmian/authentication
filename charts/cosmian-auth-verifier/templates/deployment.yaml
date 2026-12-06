@@ -191,9 +191,9 @@ spec:
               mountPath: /etc/cosmian/session-jwt
               readOnly: true
             {{- end }}
-            {{- if $av.certificateJwt.existingSecret }}
-            - name: certificate-jwt
-              mountPath: /etc/cosmian/certificate-jwt
+            {{- if $av.certifyCa.existingSecret }}
+            - name: certify-ca
+              mountPath: /etc/cosmian/certify-ca
               readOnly: true
             {{- end }}
             {{- if .Values.saml.enabled }}
@@ -245,8 +245,8 @@ spec:
             secretName: {{ . }}
             defaultMode: 0440
         {{- end }}
-        {{- with $av.certificateJwt.existingSecret }}
-        - name: certificate-jwt
+        {{- with $av.certifyCa.existingSecret }}
+        - name: certify-ca
           secret:
             secretName: {{ . }}
             defaultMode: 0440

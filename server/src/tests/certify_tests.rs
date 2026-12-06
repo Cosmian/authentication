@@ -1,11 +1,13 @@
-//! Integration tests for `POST /certify` and `GET /.well-known/certificate-jwks.json`.
+//! Integration tests for `POST /certify` and `GET /.well-known/certify-ca/{realm_id}`.
 //!
 //! Each test spins up a fresh in-memory server, authenticates as the seeded
-//! `admin` user (realm `_`), and exercises the certificate issuance flow.
+//! `admin` user (realm `_`), and exercises the certificate issuance flow. Certificates are
+//! verified with OpenSSL against the realm CA alone.
 
 use crate::{
-    AuthError, AuthResult, AuthenticationNextStep, Realm,
-    client::AuthClientScheme,
+    AuthError, AuthResult, AuthenticationNextStep, CertAttribute, CertifyRequest, CertifyResponse,
+    Realm,
+    client::{AuthClient, AuthClientScheme},
     database::APP_REALM_ADMIN_USERNAME,
     models::{ADMIN_REALM, PasswordInput, UserPass},
     tests::TEST_BOOTSTRAP_ADMIN_PASSWORD,
@@ -14,14 +16,42 @@ use crate::{
         start_test_server,
     },
 };
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use openssl::asn1::Asn1Time;
+use openssl::ec::{EcGroup, EcKey};
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::{PKey, Private};
+use openssl::stack::Stack;
+use openssl::x509::store::X509StoreBuilder;
+use openssl::x509::{X509, X509Builder, X509StoreContext};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs;
+use std::time::Duration;
+use x509_cert::Certificate;
+use x509_cert::der::asn1::{ObjectIdentifier, PrintableStringRef, Utf8StringRef};
+use x509_cert::der::{Decode, DecodePem, Encode};
+use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages, SubjectAltName};
+
+const CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+const SERIAL_NUMBER: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.5");
+const O: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
+const OU: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.11");
+const BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+const KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+const SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
+const ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+const SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+
+/// Default `Realm::certificate_max_age_seconds`, plus the clock skew `notBefore` allows.
+const DEFAULT_VALIDITY: Duration = Duration::from_secs(365 * 24 * 3600 + 300);
 
 /// Creates a username/password credential with the given `extra_claims` in `ADMIN_REALM`
 /// (already username/password-enabled, since the seeded `admin` account logs in via it),
 /// and returns an `AuthClientScheme` ready to log in as that new user.
 async fn create_user_with_extra_claims(
-    admin_client: &crate::client::AuthClient,
+    admin_client: &AuthClient,
     username: &str,
     password: &str,
     extra_claims: HashMap<String, serde_json::Value>,
@@ -44,23 +74,99 @@ async fn create_user_with_extra_claims(
     })
 }
 
-/// Decodes a `/certify` certificate against the server's certificate signing key and
-/// returns its claims as a raw JSON value, matching the style of the isolation test above.
-fn decode_certificate_claims(certificate: &str) -> serde_json::Value {
-    let cert_decoding_key = DecodingKey::from_ec_pem(
-        std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/tests/certificates/ec/auth.user1.cert.pem"
-        ))
-        .unwrap()
-        .as_slice(),
-    )
-    .unwrap();
-    let mut validation = Validation::new(Algorithm::ES256);
-    validation.validate_exp = true;
-    decode(certificate, &cert_decoding_key, &validation)
-        .expect("certificate should validate against the certificate signing key")
-        .claims
+/// A fresh P-384 key pair.
+fn p384_key() -> PKey<Private> {
+    let group = EcGroup::from_curve_name(Nid::SECP384R1).expect("P-384");
+
+    PKey::from_ec_key(EcKey::generate(&group).expect("P-384 key")).expect("PKey")
+}
+
+/// The SPKI PEM of `key`.
+fn public_pem(key: &PKey<Private>) -> String {
+    String::from_utf8(key.public_key_to_pem().expect("PEM")).expect("UTF-8")
+}
+
+fn certify_request(
+    key: &PKey<Private>,
+    claims: &[CertAttribute],
+    exclude_sub: bool,
+) -> CertifyRequest {
+    CertifyRequest {
+        verification_key: public_pem(key),
+        claims: claims.to_vec(),
+        exclude_sub,
+    }
+}
+
+fn parse(pem: &str) -> Certificate {
+    Certificate::from_pem(pem.as_bytes()).expect("PEM X.509 certificate")
+}
+
+/// Whether OpenSSL verifies `leaf`, through the `untrusted` intermediates, with `anchor` as
+/// the only trusted certificate.
+fn verifies(anchor: &str, untrusted: &[&str], leaf: &str) -> bool {
+    let mut store = X509StoreBuilder::new().expect("store");
+    store
+        .add_cert(X509::from_pem(anchor.as_bytes()).expect("anchor"))
+        .expect("add anchor");
+    let store = store.build();
+    let mut chain = Stack::new().expect("stack");
+    for cert in untrusted {
+        chain
+            .push(X509::from_pem(cert.as_bytes()).expect("untrusted"))
+            .expect("push untrusted");
+    }
+
+    let leaf = X509::from_pem(leaf.as_bytes()).expect("leaf");
+    let mut context = X509StoreContext::new().expect("context");
+
+    context
+        .init(&store, &leaf, &chain, |c| c.verify_cert())
+        .expect("verify")
+}
+
+/// The values of a subject DN attribute.
+fn dn_values(cert: &Certificate, oid: ObjectIdentifier) -> Vec<String> {
+    cert.tbs_certificate
+        .subject
+        .0
+        .iter()
+        .flat_map(|rdn| rdn.0.iter())
+        .filter(|atv| atv.oid == oid)
+        .map(|atv| {
+            atv.value
+                .decode_as::<Utf8StringRef<'_>>()
+                .map(|s| s.as_str().to_string())
+                .or_else(|_| {
+                    atv.value
+                        .decode_as::<PrintableStringRef<'_>>()
+                        .map(|s| s.as_str().to_string())
+                })
+                .expect("UTF8String or PrintableString")
+        })
+        .collect()
+}
+
+fn extension(cert: &Certificate, oid: ObjectIdentifier) -> Option<&[u8]> {
+    cert.tbs_certificate
+        .extensions
+        .iter()
+        .flatten()
+        .find(|ext| ext.extn_id == oid)
+        .map(|ext| ext.extn_value.as_bytes())
+}
+
+fn validity(cert: &Certificate) -> Duration {
+    let validity = cert.tbs_certificate.validity;
+
+    validity.not_after.to_unix_duration() - validity.not_before.to_unix_duration()
+}
+
+fn assert_status(err: &AuthError, status: &str) {
+    assert!(
+        matches!(err, AuthError::FailedHttpStatus(m) if m.contains(status)),
+        "Expected {status}, got: {err:?}"
+    );
 }
 
 fn admin_scheme() -> AuthClientScheme {
@@ -72,66 +178,78 @@ fn admin_scheme() -> AuthClientScheme {
 
 const SAMPLE_VERIFICATION_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----";
 
-/// A verification key certified while authenticated must be signed with the server's
-/// dedicated certificate key (ES256), carry the caller's own identity — never taken from
-/// the request body — and must be cryptographically rejected by the session-token validator
-/// (proving certificates and session JWTs are isolated).
+/// The certificate is a standard X.509 leaf for the submitted key, naming the caller (from the
+/// session, never the request), issued by the realm's self-signed P-384 CA, which the realm CA
+/// endpoint publishes and which alone verifies it.
 #[actix_web::test]
-async fn test_certify_returns_isolated_certificate() -> AuthResult<()> {
-    let params = get_default_server_params_with_certify()?;
-    let session_decoding_key = params.get_jwt_decoding_key()?;
-    let ctx = start_test_server(params).await?;
+async fn test_certify_issues_x509_verified_by_realm_ca() -> AuthResult<()> {
+    let ctx = start_test_server(get_default_server_params_with_certify()?).await?;
     let client = ctx.get_test_client(admin_scheme());
-
     let (result, _cookie) = client.login(ADMIN_REALM, None).await?;
     assert!(matches!(
         result.next_step,
         AuthenticationNextStep::Authenticated
     ));
 
-    let body = serde_json::json!({ "verification_key": SAMPLE_VERIFICATION_KEY });
-    let response: serde_json::Value = client
-        .post(&format!("/certify?realm={ADMIN_REALM}"), &body)
+    let key = p384_key();
+    let response = client.certify(&certify_request(&key, &[], false)).await?;
+    let anchor = ctx
+        .get_test_client(AuthClientScheme::None)
+        .get_certify_ca(ADMIN_REALM)
         .await?;
-    let certificate = response
-        .get("certificate")
-        .and_then(|v| v.as_str())
-        .expect("certify response should contain a string 'certificate' field");
+    assert_eq!(anchor, response.ca_certificate);
+    assert!(verifies(&anchor, &[], &response.certificate));
 
-    let header = decode_header(certificate).expect("certificate should have a valid JWT header");
-    assert_eq!(header.alg, Algorithm::ES256);
-
-    // The certificate signing key (auth.user1) must successfully validate it, and the
-    // claims must identify the authenticated caller — not anything from the request body.
-    let cert_decoding_key = DecodingKey::from_ec_pem(
-        std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/tests/certificates/ec/auth.user1.cert.pem"
-        ))
-        .unwrap()
-        .as_slice(),
-    )
-    .unwrap();
-    let mut validation = Validation::new(Algorithm::ES256);
-    validation.validate_exp = true;
-    let claims: serde_json::Value = decode(certificate, &cert_decoding_key, &validation)
-        .expect("certificate should validate against the certificate signing key")
-        .claims;
-    assert_eq!(claims["sub"], "admin");
-    assert_eq!(claims["realm_id"], ADMIN_REALM);
-    assert_eq!(claims["auth_scheme"], "up");
-    assert_eq!(claims["verification_key"], SAMPLE_VERIFICATION_KEY);
-
-    // Isolation: the very same token must NOT validate against the session JWT's own
-    // decoding key — it was signed with a different key entirely.
-    let mut session_validation = Validation::new(Algorithm::ES256);
-    session_validation.validate_exp = true;
-    let isolation_result =
-        decode::<serde_json::Value>(certificate, &session_decoding_key, &session_validation);
-    assert!(
-        isolation_result.is_err(),
-        "a certificate must never validate against the session JWT decoding key"
+    let leaf = parse(&response.certificate);
+    let realm_ca = parse(&anchor);
+    assert_eq!(dn_values(&leaf, CN), vec!["admin"]);
+    assert_eq!(dn_values(&realm_ca, CN), vec![ADMIN_REALM]);
+    assert_eq!(
+        realm_ca.tbs_certificate.issuer,
+        realm_ca.tbs_certificate.subject
     );
+    assert_eq!(
+        leaf.tbs_certificate.issuer,
+        realm_ca.tbs_certificate.subject
+    );
+    assert_eq!(leaf.signature_algorithm.oid, ECDSA_WITH_SHA384);
+    assert_eq!(realm_ca.signature_algorithm.oid, ECDSA_WITH_SHA384);
+    assert_eq!(
+        realm_ca
+            .tbs_certificate
+            .subject_public_key_info
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|curve| curve.decode_as::<ObjectIdentifier>().ok()),
+        Some(SECP384R1)
+    );
+    assert_eq!(
+        leaf.tbs_certificate
+            .subject_public_key_info
+            .to_der()
+            .expect("encode SPKI"),
+        key.public_key_to_der().expect("DER")
+    );
+
+    let ca_constraints = BasicConstraints::from_der(
+        extension(&realm_ca, BASIC_CONSTRAINTS).expect("basicConstraints present"),
+    )
+    .expect("decode basicConstraints");
+    assert!(ca_constraints.ca);
+    assert_eq!(ca_constraints.path_len_constraint, Some(0));
+
+    let leaf_constraints = BasicConstraints::from_der(
+        extension(&leaf, BASIC_CONSTRAINTS).expect("basicConstraints present"),
+    )
+    .expect("decode basicConstraints");
+    assert!(!leaf_constraints.ca);
+
+    let key_usage = KeyUsage::from_der(extension(&leaf, KEY_USAGE).expect("keyUsage present"))
+        .expect("decode keyUsage");
+    assert_eq!(key_usage, KeyUsage(KeyUsages::DigitalSignature.into()));
+    assert!(extension(&leaf, SUBJECT_ALT_NAME).is_none());
+    assert_eq!(validity(&leaf), DEFAULT_VALIDITY);
 
     ctx.stop_server().await
 }
@@ -177,8 +295,8 @@ async fn test_certify_rejects_empty_verification_key() -> AuthResult<()> {
     ctx.stop_server().await
 }
 
-/// When the server has no `certificate_jwt_params` configured, `/certify` must fail closed
-/// with 500 rather than silently signing with an unintended key.
+/// When the server has no `certificate_ca_params` configured, `/certify` and the realm CA
+/// endpoint must fail closed with 500 rather than silently signing with an unintended key.
 #[actix_web::test]
 async fn test_certify_without_configured_key_fails() -> AuthResult<()> {
     let ctx = start_test_server(get_default_server_params()?).await?;
@@ -195,6 +313,12 @@ async fn test_certify_without_configured_key_fails() -> AuthResult<()> {
         matches!(err, AuthError::FailedHttpStatus(ref m) if m.contains("500")),
         "Expected 500, got: {err:?}"
     );
+
+    let err = client
+        .get_certify_ca(ADMIN_REALM)
+        .await
+        .expect_err("the realm CA endpoint should fail when certificate signing is not configured");
+    assert_status(&err, "500");
 
     ctx.stop_server().await
 }
@@ -224,31 +348,46 @@ async fn test_certify_rejects_oversized_verification_key() -> AuthResult<()> {
     ctx.stop_server().await
 }
 
-/// A `verification_key` that isn't PEM-shaped must be rejected with 400, rather than being
-/// blindly trusted and embedded verbatim into a signed certificate.
+/// A `verification_key` that isn't a PEM P-384 public key must be rejected with 400: not PEM,
+/// truncated, RSA, P-256, Ed25519.
 #[actix_web::test]
 async fn test_certify_rejects_non_pem_verification_key() -> AuthResult<()> {
     let ctx = start_test_server(get_default_server_params_with_certify()?).await?;
     let client = ctx.get_test_client(admin_scheme());
     client.login(ADMIN_REALM, None).await?;
 
-    let body = serde_json::json!({ "verification_key": "not-a-pem-key-at-all" });
-    let err = client
-        .post::<_, serde_json::Value>(&format!("/certify?realm={ADMIN_REALM}"), &body)
-        .await
-        .expect_err("certify should reject a non-PEM verification_key");
+    let rsa_pem = fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/tests/certificates/rsa/auth.server.key.pem"
+    ))
+    .expect("RSA fixture");
+    let rsa_key = PKey::private_key_from_pem(&rsa_pem).expect("RSA key");
+    let p256_key =
+        EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("P-256"))
+            .expect("P-256 key");
+    let ed25519_key = PKey::generate_ed25519().expect("Ed25519 key");
+    let invalid_keys = [
+        "not-a-pem-key-at-all".to_string(),
+        SAMPLE_VERIFICATION_KEY.to_string(),
+        public_pem(&rsa_key),
+        String::from_utf8(p256_key.public_key_to_pem().expect("P-256 PEM")).expect("UTF-8"),
+        public_pem(&ed25519_key),
+    ];
+    for key in invalid_keys {
+        let body = serde_json::json!({ "verification_key": key });
+        let err = client
+            .post::<_, serde_json::Value>(&format!("/certify?realm={ADMIN_REALM}"), &body)
+            .await
+            .expect_err("certify should reject a verification_key that isn't a P-384 PEM key");
 
-    assert!(
-        matches!(err, AuthError::FailedHttpStatus(ref m) if m.contains("400")),
-        "Expected 400, got: {err:?}"
-    );
+        assert_status(&err, "400");
+    }
 
     ctx.stop_server().await
 }
 
-/// The certificate's `exp` must be computed from the session's own realm — never from the
-/// `?realm=` query parameter, which a caller could set to a different, more permissive realm
-/// while the certificate still (correctly) claims their real realm_id.
+/// The issuing CA and the TTL must be the session realm's — never the `?realm=` query
+/// parameter's, which a caller could set to a different, more permissive realm.
 #[actix_web::test]
 async fn test_certify_uses_session_realm_not_query_realm() -> AuthResult<()> {
     let ctx = start_test_server(get_default_server_params_with_certify()?).await?;
@@ -265,77 +404,122 @@ async fn test_certify_uses_session_realm_not_query_realm() -> AuthResult<()> {
         .await?;
 
     // Still authenticated to ADMIN_REALM (`_`), but pass the other realm in the query string.
-    let body = serde_json::json!({ "verification_key": SAMPLE_VERIFICATION_KEY });
-    let response: serde_json::Value = client
-        .post(&format!("/certify?realm={other_realm_id}"), &body)
+    let response: CertifyResponse = client
+        .post(
+            &format!("/certify?realm={other_realm_id}"),
+            &certify_request(&p384_key(), &[], false),
+        )
         .await?;
-    let certificate = response
-        .get("certificate")
-        .and_then(|v| v.as_str())
-        .expect("certify response should contain a string 'certificate' field");
 
-    let mut validation = Validation::new(Algorithm::ES256);
-    validation.validate_exp = false;
-    let cert_decoding_key = DecodingKey::from_ec_pem(
-        std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/tests/certificates/ec/auth.user1.cert.pem"
-        ))
-        .unwrap()
-        .as_slice(),
-    )
-    .unwrap();
-    let claims: serde_json::Value = decode(certificate, &cert_decoding_key, &validation)
-        .expect("certificate should validate against the certificate signing key")
-        .claims;
-
-    // realm_id claimed is the session's real realm, not the query-param realm.
-    assert_eq!(claims["realm_id"], ADMIN_REALM);
-    // The TTL used is ADMIN_REALM's (365 days), not other_realm's 60 seconds.
-    let iat = claims["iat"].as_i64().expect("iat should be present");
-    let exp = claims["exp"].as_i64().expect("exp should be present");
     assert_eq!(
-        exp - iat,
-        365 * 24 * 3600,
+        dn_values(&parse(&response.ca_certificate), CN),
+        vec![ADMIN_REALM]
+    );
+    assert_eq!(
+        validity(&parse(&response.certificate)),
+        DEFAULT_VALIDITY,
         "expected ADMIN_REALM's certificate TTL, not the query-param realm's"
     );
 
     ctx.stop_server().await
 }
 
-/// The certificate JWKS document is only served when certificate signing is configured.
+/// A realm's CA is the same across server instances (derived, not stored), differs between
+/// realms, rejects the other realm's certificates, and is 404 for an unknown realm.
 #[actix_web::test]
-async fn test_certificate_jwks_availability() -> AuthResult<()> {
-    let configured_ctx = start_test_server(get_default_server_params_with_certify()?).await?;
-    let configured_client = configured_ctx.get_test_client(AuthClientScheme::None);
-    let jwks: serde_json::Value = configured_client
-        .get("/.well-known/certificate-jwks.json")
-        .await?;
-    assert!(
-        jwks.get("keys")
-            .and_then(|k| k.as_array())
-            .is_some_and(|a| !a.is_empty()),
-        "expected a non-empty keys array, got: {jwks:?}"
-    );
-    configured_ctx.stop_server().await?;
+async fn test_certify_ca_is_deterministic_and_isolated_per_realm() -> AuthResult<()> {
+    let other_realm_id = "certify-ca-realm";
+    let mut anchors = Vec::new();
+    for _ in 0..2 {
+        let ctx = start_test_server(get_default_server_params_with_certify()?).await?;
+        let client = ctx.get_test_client(admin_scheme());
+        client.login(ADMIN_REALM, None).await?;
+        client
+            .create_realm_as_super_admin(&test_realm(other_realm_id))
+            .await?;
 
-    let unconfigured_ctx = start_test_server(get_default_server_params()?).await?;
-    let unconfigured_client = unconfigured_ctx.get_test_client(AuthClientScheme::None);
-    let err = unconfigured_client
-        .get::<serde_json::Value>("/.well-known/certificate-jwks.json")
-        .await
-        .expect_err("certificate JWKS should 404 when unconfigured");
-    assert!(
-        matches!(err, AuthError::FailedHttpStatus(ref m) if m.contains("404")),
-        "Expected 404, got: {err:?}"
-    );
+        let public_client = ctx.get_test_client(AuthClientScheme::None);
+        let admin_anchor = public_client.get_certify_ca(ADMIN_REALM).await?;
+        let other_anchor = public_client.get_certify_ca(other_realm_id).await?;
+        let response = client
+            .certify(&certify_request(&p384_key(), &[], false))
+            .await?;
 
-    unconfigured_ctx.stop_server().await
+        assert!(verifies(&admin_anchor, &[], &response.certificate));
+        assert!(!verifies(&other_anchor, &[], &response.certificate));
+        assert!(!verifies(
+            &other_anchor,
+            &[&response.ca_certificate],
+            &response.certificate
+        ));
+
+        let err = public_client
+            .get_certify_ca("no-such-realm")
+            .await
+            .expect_err("an unknown realm has no CA");
+        assert_status(&err, "404");
+
+        anchors.push((admin_anchor, other_anchor));
+        ctx.stop_server().await?;
+    }
+
+    assert_eq!(anchors[0], anchors[1]);
+    assert_ne!(anchors[0].0, anchors[0].1);
+
+    Ok(())
 }
 
-/// `claims` only copies names that are both requested and actually present in the
-/// session's own extra claims — nothing is copied by default, and requesting a claim
-/// absent from the session is silently ignored rather than erroring.
+/// A tampered leaf is rejected, and so is a certificate signed by a leaf: a leaf is no CA.
+#[actix_web::test]
+async fn test_certify_tampered_leaf_and_leaf_as_issuer_rejected() -> AuthResult<()> {
+    let ctx = start_test_server(get_default_server_params_with_certify()?).await?;
+    let client = ctx.get_test_client(admin_scheme());
+    client.login(ADMIN_REALM, None).await?;
+
+    let key = p384_key();
+    let response = client.certify(&certify_request(&key, &[], false)).await?;
+    let anchor = &response.ca_certificate;
+
+    let mut der = parse(&response.certificate).to_der().expect("DER");
+    let last = der.len() - 1;
+    der[last] ^= 1;
+    let tampered = X509::from_der(&der)
+        .expect("still DER")
+        .to_pem()
+        .expect("PEM");
+    assert!(!verifies(
+        anchor,
+        &[],
+        &String::from_utf8(tampered).expect("UTF-8")
+    ));
+
+    let leaf = X509::from_pem(response.certificate.as_bytes()).expect("leaf");
+    let mut builder = X509Builder::new().expect("builder");
+    builder.set_version(2).expect("v3");
+    builder
+        .set_subject_name(leaf.subject_name())
+        .expect("subject");
+    builder
+        .set_issuer_name(leaf.subject_name())
+        .expect("issuer");
+    builder.set_pubkey(&p384_key()).expect("pubkey");
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).expect("time"))
+        .expect("notBefore");
+    builder
+        .set_not_after(&Asn1Time::days_from_now(1).expect("time"))
+        .expect("notAfter");
+    builder.sign(&key, MessageDigest::sha384()).expect("sign");
+    let forged = String::from_utf8(builder.build().to_pem().expect("PEM")).expect("UTF-8");
+
+    assert!(!verifies(anchor, &[&response.certificate], &forged));
+
+    ctx.stop_server().await
+}
+
+/// Each requested attribute takes the session extra claim of the same name, in `CertAttribute`
+/// order with the authentication method as OU after the O and the CN last; a requested attribute whose claim is absent is ignored, and numbers
+/// are written as strings.
 #[actix_web::test]
 async fn test_certify_copies_only_requested_and_present_extra_claims() -> AuthResult<()> {
     let ctx = start_test_server(get_default_server_params_with_certify()?).await?;
@@ -346,31 +530,57 @@ async fn test_certify_copies_only_requested_and_present_extra_claims() -> AuthRe
         &admin_client,
         "certify-claims-user",
         "certify-claims-pw-1!",
-        HashMap::from([("as_registrant".to_string(), serde_json::json!("acme-corp"))]),
+        HashMap::from([
+            ("serialNumber".to_string(), serde_json::json!("V-42")),
+            ("email".to_string(), serde_json::json!("voter@acme.com")),
+            ("organizationName".to_string(), serde_json::json!(7)),
+            (
+                "uri".to_string(),
+                serde_json::json!("https://acme.com/voters/42"),
+            ),
+        ]),
     )
     .await?;
     let client = ctx.get_test_client(scheme);
     client.login(ADMIN_REALM, None).await?;
 
-    // Request the present claim plus one that doesn't exist in the session.
-    let body = serde_json::json!({
-        "verification_key": SAMPLE_VERIFICATION_KEY,
-        "claims": ["as_registrant", "does_not_exist"],
-    });
-    let response: serde_json::Value = client
-        .post(&format!("/certify?realm={ADMIN_REALM}"), &body)
+    let response = client
+        .certify(&certify_request(
+            &p384_key(),
+            &[
+                CertAttribute::SerialNumber,
+                CertAttribute::Email,
+                CertAttribute::OrganizationName,
+                CertAttribute::GivenName,
+            ],
+            false,
+        ))
         .await?;
-    let certificate = response
-        .get("certificate")
-        .and_then(|v| v.as_str())
-        .expect("certify response should contain a string 'certificate' field");
-    let claims = decode_certificate_claims(certificate);
+    let leaf = parse(&response.certificate);
+    let dn_order: Vec<ObjectIdentifier> = leaf
+        .tbs_certificate
+        .subject
+        .0
+        .iter()
+        .flat_map(|rdn| rdn.0.iter().map(|atv| atv.oid))
+        .collect();
 
-    assert_eq!(claims["sub"], "certify-claims-user");
-    assert_eq!(claims["as_registrant"], "acme-corp");
+    assert_eq!(dn_order, vec![O, OU, SERIAL_NUMBER, CN]);
+    assert_eq!(dn_values(&leaf, CN), vec!["certify-claims-user"]);
+    assert_eq!(dn_values(&leaf, SERIAL_NUMBER), vec!["V-42"]);
+    assert_eq!(dn_values(&leaf, O), vec!["7"]);
+    assert_eq!(dn_values(&leaf, OU), vec!["username-password"]);
+
+    let san = SubjectAltName::from_der(
+        extension(&leaf, SUBJECT_ALT_NAME).expect("subjectAltName present"),
+    )
+    .expect("decode subjectAltName");
     assert!(
-        claims.get("does_not_exist").is_none(),
-        "a requested-but-absent claim must not appear in the certificate: {claims:?}"
+        matches!(
+            san.0.as_slice(),
+            [GeneralName::Rfc822Name(mail)] if mail.as_str() == "voter@acme.com"
+        ),
+        "only requested attributes are written"
     );
 
     ctx.stop_server().await
@@ -386,7 +596,7 @@ async fn test_certify_exclude_sub_rejected_without_a_present_claim() -> AuthResu
     client.login(ADMIN_REALM, None).await?;
 
     let body = serde_json::json!({
-        "verification_key": SAMPLE_VERIFICATION_KEY,
+        "verification_key": public_pem(&p384_key()),
         "exclude_sub": true,
     });
     let err = client
@@ -402,70 +612,98 @@ async fn test_certify_exclude_sub_rejected_without_a_present_claim() -> AuthResu
     ctx.stop_server().await
 }
 
-/// `exclude_sub: true` together with a requested claim that IS present in the session
-/// produces a certificate carrying that claim but no `sub`.
+/// `exclude_sub: true` together with a requested claim present in the session produces a
+/// certificate carrying that claim, with the key's fingerprint as CN and no `sub` anywhere.
 #[actix_web::test]
 async fn test_certify_exclude_sub_omits_subject_when_claim_present() -> AuthResult<()> {
     let ctx = start_test_server(get_default_server_params_with_certify()?).await?;
     let admin_client = ctx.get_test_client(admin_scheme());
     admin_client.login(ADMIN_REALM, None).await?;
 
+    let username = "certify-exclude-sub-user";
     let scheme = create_user_with_extra_claims(
         &admin_client,
-        "certify-exclude-sub-user",
+        username,
         "certify-exclude-sub-pw-1!",
-        HashMap::from([("as_registrant".to_string(), serde_json::json!("acme-corp"))]),
+        HashMap::from([("serialNumber".to_string(), serde_json::json!("V-43"))]),
     )
     .await?;
     let client = ctx.get_test_client(scheme);
     client.login(ADMIN_REALM, None).await?;
 
-    let body = serde_json::json!({
-        "verification_key": SAMPLE_VERIFICATION_KEY,
-        "claims": ["as_registrant"],
-        "exclude_sub": true,
-    });
-    let response: serde_json::Value = client
-        .post(&format!("/certify?realm={ADMIN_REALM}"), &body)
+    let key = p384_key();
+    let response = client
+        .certify(&certify_request(&key, &[CertAttribute::SerialNumber], true))
         .await?;
-    let certificate = response
-        .get("certificate")
-        .and_then(|v| v.as_str())
-        .expect("certify response should contain a string 'certificate' field");
-    let claims = decode_certificate_claims(certificate);
+    let leaf = parse(&response.certificate);
+    let fingerprint = hex::encode(Sha256::digest(key.public_key_to_der().expect("DER")));
 
+    assert_eq!(dn_values(&leaf, CN), vec![fingerprint]);
+    assert_eq!(dn_values(&leaf, SERIAL_NUMBER), vec!["V-43"]);
     assert!(
-        claims.get("sub").is_none(),
-        "sub must be absent when exclude_sub was requested and honored: {claims:?}"
+        !String::from_utf8_lossy(&leaf.to_der().expect("DER")).contains(username),
+        "sub must not appear in the certificate"
     );
-    assert_eq!(claims["as_registrant"], "acme-corp");
-    assert_eq!(claims["realm_id"], ADMIN_REALM);
 
     ctx.stop_server().await
 }
 
-/// Requesting a reserved claim name via `claims` must be rejected with 400, even though it
-/// would just intersect to nothing against the session's own extra claims otherwise — this is
-/// defense in depth against a row provisioned before enrollment validated `extra_claims`.
+/// Requesting anything but a supported attribute must be rejected with 400: the request
+/// chooses which attributes to fill, never which claim fills them, and never the CN.
 #[actix_web::test]
-async fn test_certify_rejects_reserved_claim_name_in_claims() -> AuthResult<()> {
+async fn test_certify_rejects_unknown_attribute_in_claims() -> AuthResult<()> {
     let ctx = start_test_server(get_default_server_params_with_certify()?).await?;
     let client = ctx.get_test_client(admin_scheme());
     client.login(ADMIN_REALM, None).await?;
 
-    let body = serde_json::json!({
-        "verification_key": SAMPLE_VERIFICATION_KEY,
-        "claims": ["auth_scheme"],
-    });
-    let err = client
-        .post::<_, serde_json::Value>(&format!("/certify?realm={ADMIN_REALM}"), &body)
-        .await
-        .expect_err("a reserved claim name in 'claims' must be rejected");
+    let key = public_pem(&p384_key());
+    for claims in [
+        serde_json::json!(["commonName"]),
+        serde_json::json!(["auth_scheme"]),
+        serde_json::json!({ "manager": "commonName" }),
+    ] {
+        let body = serde_json::json!({ "verification_key": key, "claims": claims });
+        let err = client
+            .post::<_, serde_json::Value>(&format!("/certify?realm={ADMIN_REALM}"), &body)
+            .await
+            .expect_err("an unknown attribute in 'claims' must be rejected");
 
-    assert!(
-        matches!(err, AuthError::FailedHttpStatus(ref m) if m.contains("400")),
-        "Expected 400, got: {err:?}"
-    );
+        assert_status(&err, "400");
+    }
+
+    ctx.stop_server().await
+}
+
+/// A claim value that doesn't fit its attribute is rejected with 400 (the cases are
+/// unit-tested in `certify`).
+#[actix_web::test]
+async fn test_certify_rejects_invalid_claim_value() -> AuthResult<()> {
+    let ctx = start_test_server(get_default_server_params_with_certify()?).await?;
+    let admin_client = ctx.get_test_client(admin_scheme());
+    admin_client.login(ADMIN_REALM, None).await?;
+
+    let scheme = create_user_with_extra_claims(
+        &admin_client,
+        "certify-bad-value-user",
+        "certify-bad-value-pw-1!",
+        HashMap::from([(
+            "email".to_string(),
+            serde_json::json!("voter\u{0}@acme.com"),
+        )]),
+    )
+    .await?;
+    let client = ctx.get_test_client(scheme);
+    client.login(ADMIN_REALM, None).await?;
+
+    let err = client
+        .certify(&certify_request(
+            &p384_key(),
+            &[CertAttribute::Email],
+            false,
+        ))
+        .await
+        .expect_err("an invalid claim value must be rejected");
+    assert_status(&err, "400");
 
     ctx.stop_server().await
 }

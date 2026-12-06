@@ -1,6 +1,7 @@
 use crate::{
     AdminAuth, AppTokenExtract, AuthResult, AuthResultHelper, CookieAuthSameServer, ExtractRealm,
     InjectAdminRealm, UsernamePasswordAuth,
+    certify::CertifyCa,
     middleware::{
         AccountThrottle, EnsureAuth, JwksManager, JwtAuth, LoginRateLimit, parse_trusted_proxies,
         require_super_admin,
@@ -20,8 +21,8 @@ use crate::{
             auth_token_lookup_self,
             auth_token_renew_self,
             auth_token_revoke_self,
-            certificate_jwks_well_known,
             certify,
+            certify_ca,
             create_admin,
             create_realm,
             create_userpass,
@@ -348,35 +349,13 @@ async fn prepare_auth_verifier(
             .map_err(|e| crate::AuthError::Init(format!("Failed to build JWKS: {e}")))?,
     );
 
-    // Certificate signing key for `POST /certify` — optional, and deliberately always ES256
-    // regardless of the (generic) algorithm used for session JWTs. `None` when
-    // `certificate_jwt_params` is unset: /certify and the certificate JWKS become unavailable
-    // but the rest of the server is unaffected.
-    let cert_jwt_config = match (
-        params.get_certificate_encoding_key()?,
-        params.get_certificate_decoding_key()?,
-    ) {
-        (Some(encoding_key), Some(decoding_key)) => Some(Arc::new(JwtTokenConfig {
-            algorithm: Algorithm::ES256,
-            encoding_key,
-            decoding_key,
-        })),
-        _ => None,
-    };
-    let cert_jwks_data = params
-        .certificate_jwt_params
+    // Realm CAs of `POST /certify` — optional. `None` when `certificate_ca_params` is unset:
+    // /certify and the realm CA endpoint become unavailable but the rest of the server is
+    // unaffected.
+    let realm_cas = params
+        .certificate_ca_params
         .as_ref()
-        .map(|cert_params| {
-            let pem = std::fs::read_to_string(&cert_params.cert_ec_public_key).map_err(|e| {
-                crate::AuthError::Init(format!(
-                    "Failed to read certificate public key PEM for JWKS ({}): {e}",
-                    cert_params.cert_ec_public_key
-                ))
-            })?;
-            crate::session::build_jwks_from_pem(&pem).map_err(|e| {
-                crate::AuthError::Init(format!("Failed to build certificate JWKS: {e}"))
-            })
-        })
+        .map(|ca_params| CertifyCa::from_file(&ca_params.master_key))
         .transpose()?
         .map(Arc::new);
 
@@ -407,8 +386,7 @@ async fn prepare_auth_verifier(
             default_username.clone(),
             jwt_token_config.clone(),
             jwks_data.clone(),
-            cert_jwt_config.clone(),
-            cert_jwks_data.clone(),
+            realm_cas.clone(),
             saml_state.clone(),
             login_rate_limit.clone(),
             account_throttle.clone(),
@@ -472,8 +450,7 @@ fn build_app(
     default_username: Option<String>,
     jwt_token_config: Arc<JwtTokenConfig>,
     jwks_data: Arc<JwksData>,
-    cert_jwt_config: Option<Arc<JwtTokenConfig>>,
-    cert_jwks_data: Option<Arc<JwksData>>,
+    realm_cas: Option<Arc<CertifyCa>>,
     saml_state: SamlScopeState,
     login_rate_limit: LoginRateLimit,
     account_throttle: Arc<AccountThrottle>,
@@ -506,8 +483,7 @@ fn build_app(
         .app_data(Data::new(session_store.clone()))
         .app_data(Data::new(jwt_token_config.clone()))
         .app_data(Data::new(jwks_data.clone()))
-        .app_data(Data::new(cert_jwt_config.clone()))
-        .app_data(Data::new(cert_jwks_data.clone()))
+        .app_data(Data::new(realm_cas.clone()))
         .app_data(PayloadConfig::new(1_000_000))
         .app_data(JsonConfig::default().limit(1_000_000));
 
@@ -562,10 +538,7 @@ fn build_app(
     let well_known_scope = web::scope("/.well-known")
         .wrap(Cors::permissive())
         .route("/jwks.json", web::get().to(jwks_well_known))
-        .route(
-            "/certificate-jwks.json",
-            web::get().to(certificate_jwks_well_known),
-        );
+        .route("/certify-ca/{realm_id}", web::get().to(certify_ca));
 
     #[cfg(feature = "swagger-ui")]
     let public_scope = {
