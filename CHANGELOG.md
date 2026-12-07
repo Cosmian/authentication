@@ -52,6 +52,7 @@ All notable changes to this project will be documented in this file.
 - **Tests:** added `sessions_authz_tests`, `admin_logins_tests`, `login_protection_tests`, forced password-change / bootstrap / test-material / concurrent membership tests (HTTP and across SQLite, PostgreSQL, MySQL), and admin UI unit + Playwright tests for permissions, `LoginPage`, and `RealmFormDrawer`.
 - **Docs:** updated authorization guide, API reference, OpenAPI (`new_password`, `ChangePassword`, `429`, `409`, `/v1/auth/userpass/login`), client library guide, installation, getting started, server configuration (Login Protection, Initial Super Admin, Public Test Keys), 2FA guide, SAML testing, Helm chart README, `DEV_GUIDE.md`, `AGENTS.md` (including the admin UI impact rule and common issues), and fixed a dead link in the SPIRE guide.
 - **Test and packaging fixes:** renew the admin-ui pnpm Nix hashes after the Dependabot bump and allocate test server ports outside the ephemeral range to stop "Address already in use" test failures
+- **Security:** bump `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), fixing the `cargo deny` advisories failure on CI
 - **Packaging:** renew the admin-ui pnpm Nix hashes (linux-x86_64, linux-aarch64, darwin) after the `cross-spawn` / `minimatch` Dependabot bump (#146)
 
 ## [0.5.0] - 2026-10-26
