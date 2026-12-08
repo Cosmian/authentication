@@ -359,6 +359,7 @@ dependencies = [
  "tokio",
  "toml",
  "totp-rs",
+ "unicode-normalization",
  "url",
  "uuid",
  "x509-cert",

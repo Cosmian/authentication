@@ -570,7 +570,9 @@ components:
             Attributes to write, each from the session extra claim of the same name (set via
             UserPass.extra_claims at enrollment). Only attributes whose claim is present in
             the session are written — nothing is by default. A claim value must be a
-            non-empty string or number without control characters, fitting its attribute.
+            non-empty string or number fitting its attribute, in NFKC, without control or
+            formatting characters, whitespace other than U+0020, or leading, trailing or
+            repeated spaces (the same holds for `sub`).
           example: [serialNumber, email]
         exclude_sub:
           type: boolean

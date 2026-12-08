@@ -224,10 +224,13 @@ decides what each attribute says.
 | `email`                  | subjectAltName `rfc822Name`, RFC 5321 dot-atom mailbox | 255 |
 | `uri`                    | subjectAltName `uniformResourceIdentifier`, absolute URI of RFC 3986 characters | 255 |
 
-A claim value must be a JSON string or number (written as a string), non-empty, without
-control characters or leading, trailing or repeated spaces (which DN comparison ignores), and
-within the attribute's maximum length in characters (the upper bounds of RFC 5280
-Appendix A for the DN attributes). The same holds for `sub` when it is the `CN`.
+A claim value must be a JSON string or number (written as a string), non-empty, and within
+the attribute's maximum length in characters (the upper bounds of RFC 5280 Appendix A for the
+DN attributes). It must also be left unchanged by the RFC 4518 string preparation that DN
+comparison applies, case folding aside: no control or formatting characters (such as
+zero-width spaces, soft hyphens or bidi overrides), no whitespace other than U+0020, no
+leading, trailing or repeated space, and in Unicode normalization form KC (so no full-width
+letters, for example). The same holds for `sub` when it is the `CN`.
 
 The certificate contains:
 
@@ -268,7 +271,7 @@ The certificate contains:
   `SubjectPublicKeyInfo`;
 - `claims` names something other than an attribute of the table above;
 - a claim value is not a string or a number, or doesn't fit its attribute;
-- `sub` is longer than 64 characters or holds a control character, without `exclude_sub`;
+- `sub` is longer than 64 characters or breaks the value rules above, without `exclude_sub`;
 - `exclude_sub: true` while no listed claim is present in the session.
 
 **Response — `401 Unauthorized`** — no valid session cookie.

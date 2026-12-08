@@ -65,6 +65,7 @@ tokio = { workspace = true }
 auth_client = { path = "../client", version = "0.5.0", features = ["_server"] }
 toml = { workspace = true }
 totp-rs = { workspace = true, features = ["otpauth", "gen_secret"] }
+unicode-normalization = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 x509-cert = { workspace = true, features = ["builder", "hazmat"] }

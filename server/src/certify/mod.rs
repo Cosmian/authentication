@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::fs::read_to_string;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +19,7 @@ use p384::pkcs8::DecodePrivateKey;
 use rand_core::CryptoRngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use unicode_normalization::is_nfkc;
 use url::Url;
 use x509_cert::Certificate;
 use x509_cert::attr::AttributeTypeAndValue;
@@ -61,6 +63,26 @@ const ORGANIZATIONAL_UNIT_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("
 const SERIAL_NUMBER_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.5");
 /// Upper bound of `commonName` (RFC 5280 Appendix A, `ub-common-name`).
 const COMMON_NAME_MAX_LEN: usize = 64;
+
+/// Code points that RFC 4518 section 2.2 maps to nothing, control characters (Cc) aside.
+const MAPPED_TO_NOTHING: [RangeInclusive<char>; 16] = [
+    '\u{00AD}'..='\u{00AD}',
+    '\u{034F}'..='\u{034F}',
+    '\u{06DD}'..='\u{06DD}',
+    '\u{070F}'..='\u{070F}',
+    '\u{1806}'..='\u{1806}',
+    '\u{180B}'..='\u{180E}',
+    '\u{200B}'..='\u{200F}',
+    '\u{202A}'..='\u{202E}',
+    '\u{2060}'..='\u{2063}',
+    '\u{206A}'..='\u{206F}',
+    '\u{FE00}'..='\u{FE0F}',
+    '\u{FEFF}'..='\u{FEFF}',
+    '\u{FFF9}'..='\u{FFFC}',
+    '\u{1D173}'..='\u{1D17A}',
+    '\u{E0001}'..='\u{E0001}',
+    '\u{E0020}'..='\u{E007F}',
+];
 
 /// The realm CAs, all derived from one master key.
 pub(crate) struct CertifyCa {
@@ -487,24 +509,50 @@ impl LeafIdentity {
         Ok(())
     }
 
-    /// Rejects an empty value, a control character, a space that DN comparison ignores
-    /// (leading, trailing or repeated, RFC 4518) or a value over `max_len` characters.
+    /// Rejects a value that RFC 4518 string preparation (used by DN comparison) would turn
+    /// into another value, apart from case folding; and an empty value or one over `max_len`
+    /// characters.
     fn check_value(name: &str, value: &str, max_len: usize) -> AuthResult<()> {
+        // 1. Not empty, no control character (Cc).
         if value.is_empty() || value.chars().any(char::is_control) {
             return Err(AuthError::BadRequest(format!(
                 "claim '{name}' is empty or holds a control character"
             )));
         }
 
-        if value.starts_with(char::is_whitespace)
-            || value.ends_with(char::is_whitespace)
-            || value.contains("  ")
+        // 2. No code point that RFC 4518 section 2.2 maps to nothing (format characters such
+        // as zero-width spaces, soft hyphens or bidi overrides).
+        if value
+            .chars()
+            .any(|c| MAPPED_TO_NOTHING.iter().any(|range| range.contains(&c)))
         {
+            return Err(AuthError::BadRequest(format!(
+                "claim '{name}' holds an invisible or formatting character"
+            )));
+        }
+
+        // 3. No whitespace other than U+0020, which RFC 4518 section 2.2 maps to U+0020.
+        if value.chars().any(|c| c.is_whitespace() && c != ' ') {
+            return Err(AuthError::BadRequest(format!(
+                "claim '{name}' holds a whitespace character other than a space"
+            )));
+        }
+
+        // 4. Already in NFKC, which RFC 4518 section 2.3 applies.
+        if !is_nfkc(value) {
+            return Err(AuthError::BadRequest(format!(
+                "claim '{name}' is not in Unicode normalization form KC"
+            )));
+        }
+
+        // 5. No space that RFC 4518 section 2.6.1 ignores: leading, trailing or repeated.
+        if value.starts_with(' ') || value.ends_with(' ') || value.contains("  ") {
             return Err(AuthError::BadRequest(format!(
                 "claim '{name}' has a leading, trailing or repeated space"
             )));
         }
 
+        // 6. Within the attribute's upper bound.
         if value.chars().count() > max_len {
             return Err(AuthError::BadRequest(format!(
                 "claim '{name}' exceeds {max_len} characters"
@@ -613,6 +661,12 @@ mod tests {
             (CertAttribute::Title, json!(" Mayor")),
             (CertAttribute::Title, json!("Mayor ")),
             (CertAttribute::Title, json!("Deputy  Mayor")),
+            (CertAttribute::Title, json!("Ma\u{200B}yor")),
+            (CertAttribute::Title, json!("Ma\u{AD}yor")),
+            (CertAttribute::Title, json!("\u{202E}royaM")),
+            (CertAttribute::Title, json!("Deputy\u{A0}Mayor")),
+            (CertAttribute::Title, json!("Deputy\u{2003}Mayor")),
+            (CertAttribute::Title, json!("\u{FF2D}ayor")),
         ];
         for (attribute, value) in cases {
             let claims = HashMap::from([(attribute.claim_name().to_string(), value.clone())]);
@@ -638,7 +692,13 @@ mod tests {
         );
         assert!(matches!(result, Err(AuthError::BadRequest(_))));
 
-        for sub in [" alice", "alice ", "Alice  Smith"] {
+        for sub in [
+            " alice",
+            "alice ",
+            "Alice  Smith",
+            "alice\u{200B}",
+            "\u{FF41}lice",
+        ] {
             let result = LeafIdentity::new(
                 &request(vec![]),
                 sub.into(),
@@ -653,13 +713,15 @@ mod tests {
         }
     }
 
-    /// Values at their attribute's upper bound are accepted.
+    /// Values at their attribute's upper bound, and non-ASCII values in NFKC with single inner
+    /// spaces, are accepted.
     #[test]
     fn claim_values_at_the_upper_bound_are_accepted() {
         let spki = random_spki();
         let claims = HashMap::from([
             ("title".to_string(), json!("t".repeat(64))),
             ("pseudonym".to_string(), json!("p".repeat(128))),
+            ("surname".to_string(), json!("Müller de Saint-Étienne")),
             (
                 "email".to_string(),
                 json!("first.last+tag@mail.acme-corp.com"),
@@ -672,6 +734,7 @@ mod tests {
         let request = request(vec![
             CertAttribute::Title,
             CertAttribute::Pseudonym,
+            CertAttribute::Surname,
             CertAttribute::Email,
             CertAttribute::Uri,
         ]);
@@ -683,7 +746,7 @@ mod tests {
             &spki,
         )
         .expect("valid");
-        assert_eq!(identity.attributes.len(), 4);
+        assert_eq!(identity.attributes.len(), 5);
     }
 
     /// The realm ID is the CA's CN: an ID over the commonName bound gets no CA.
