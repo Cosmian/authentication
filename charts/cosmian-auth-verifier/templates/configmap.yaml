@@ -48,11 +48,10 @@ data:
     jwt_ec_private_key = "/etc/cosmian/session-jwt/tls.key"
     jwt_ec_public_key = "/etc/cosmian/session-jwt/tls.crt"
     {{- end }}
-    {{- if $av.certificateJwt.existingSecret }}
+    {{- if $av.certifyCa.existingSecret }}
 
-    [certificate_jwt_params]
-    cert_ec_private_key = "/etc/cosmian/certificate-jwt/tls.key"
-    cert_ec_public_key = "/etc/cosmian/certificate-jwt/tls.crt"
+    [certificate_ca_params]
+    master_key = "/etc/cosmian/certify-ca/tls.key"
     {{- end }}
     {{- if .Values.saml.enabled }}
 

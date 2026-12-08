@@ -51,7 +51,7 @@ fn spki_from_pem(pem: &str) -> crate::AuthResult<SubjectPublicKeyInfoOwned> {
     if pem.contains("BEGIN CERTIFICATE") {
         let cert = Certificate::from_pem(pem)
             .map_err(|e| AuthError::Config(format!("Failed to parse X.509 certificate: {e}")))?;
-        Ok(cert.tbs_certificate.subject_public_key_info)
+        Ok(cert.tbs_certificate().subject_public_key_info().clone())
     } else {
         SubjectPublicKeyInfoOwned::from_pem(pem)
             .map_err(|e| AuthError::Config(format!("Failed to parse public key PEM: {e}")))

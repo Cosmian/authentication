@@ -10,7 +10,7 @@ All endpoints are served over **HTTPS only**. The base URL is `https://{host}:{p
 
 - [Public Endpoints](#public-endpoints)
 - [Authentication — Login and Session Claims](#authentication--login-and-session-claims)
-  - [`POST /certify`](#post-certifyrealmrealm_id)
+  - [`POST /certify`](#post-certify)
 - [SAML 2.0 Single Sign-On](#saml-20-single-sign-on)
 - [Session Management](#session-management)
 - [Machine Authentication (AppRole / Kubernetes / Token)](#machine-authentication-approle--kubernetes--token)
@@ -67,13 +67,26 @@ Returns the JSON Web Key Set containing the server's public key(s) for JWT signa
 
 ---
 
-### `GET /.well-known/certificate-jwks.json`
+### `GET /.well-known/certify-ca/{realm_id}`
 
-Returns the JSON Web Key Set for the **certificate** signing key used by `POST /certify` —
-deliberately a separate document from `/.well-known/jwks.json`, since certificates are
-signed with a key distinct from the session JWT key. Same response shape as above.
+Returns the self-signed certificate of the realm's `POST /certify` CA, PEM
+(`application/pem-certificate-chain`). This certificate, or its public key, is the realm's
+trust anchor: a relying party pins it beforehand and verifies the realm's certificates
+against it alone.
 
-**Response — `404 Not Found`** — certificate signing is not configured on this server.
+Each realm has its own ECDSA P-384 key pair, and every signature uses `ecdsa-with-SHA384`.
+The CA (`CN=<realm_id>`, `CA:TRUE, pathlen:0`, `keyCertSign, cRLSign`, valid from
+2026-01-01 to 9999-12-31) is derived from the `master_key` of `[certificate_ca_params]` and
+the realm ID, so it is the same on every call, restart and replica, and nothing is stored.
+A realm deleted and then recreated with the same ID gets the same CA back, which still
+verifies the certificates issued before, until they expire: do not reuse a realm ID. Replacing
+the master key replaces every realm's CA; use one master key per environment. The server
+keeps no revocation list. A realm whose ID exceeds 64 characters, the bound of a
+`commonName`, has no CA: both this endpoint and `POST /certify` answer 500 for it.
+
+**Response — `404 Not Found`** — no such realm.
+
+**Response — `500 Internal Server Error`** — no `[certificate_ca_params]` on this server.
 
 ---
 
@@ -157,51 +170,113 @@ See [Data Types — ClientClaims](#clientclaims) for the full field reference.
 
 ---
 
-### `POST /certify?realm={realm_id}`
+### `POST /certify`
 
 Certify a verification (public) key under the identity of the currently authenticated
-session. Returns a long-lived, ES256-signed certificate binding the caller's `realm_id`,
-`sub` and `auth_scheme` to the supplied key — signed with a dedicated certificate signing
-key, entirely separate from the session JWT key, so the certificate can never be presented
-back as a session cookie/token.
+session. Returns a standard X.509 v3 certificate issued by the session realm's CA (see
+[`GET /.well-known/certify-ca/{realm_id}`](#get-well-knowncertify-carealm_id)). The
+certificate contains only standard X.509 fields, so a relying party verifies it like any
+other certificate.
 
-**Authentication:** Session cookie (`_ea_` cookie).
+The certificate carries no realm field: the realm is the issuing CA. A relying party
+establishes it by verifying the certificate against that realm's CA certificate, pinned
+beforehand. It must never read the realm from the issuer name or from a subject attribute:
+any CA can write `CN=<realm_id>`.
+
+The server takes no proof that the caller holds the private key of `verification_key`: a
+caller can have someone else's public key certified under its own identity. The certificate
+therefore asserts `digitalSignature` only, not `nonRepudiation`. A relying party must not
+attribute content to the certificate's subject on the signature alone: it obtains proof of
+possession itself (for example by having the holder sign a challenge), or requires the
+signed content to name the certificate or its subject.
+
+**Authentication:** Session cookie (`_ea_` cookie). The realm and `sub` come from the
+session, never from the request.
 
 **Request body:**
 
 ```json
 {
   "verification_key": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
-  "claims": ["as_registrant"],
+  "claims": ["serialNumber", "email"],
   "exclude_sub": false
 }
 ```
 
-| Field               | Type       | Description                                                                                                                                     |
-| ------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `verification_key`  | `String`   | PEM-encoded public key to certify                                                                                                                |
-| `claims`            | `String[]` | Optional, default `[]`. Names of the session's [extra claims](#userpass) to copy into the certificate. Only names both listed here and present in the session are included — nothing is copied by default. |
-| `exclude_sub`       | `bool`     | Optional, default `false`. Omit `sub` from the certificate. Only allowed when `claims` yields at least one claim actually present in the session — a certificate can't identify nobody. |
+| Field               | Type     | Description |
+| ------------------- | -------- | ----------- |
+| `verification_key`  | `String` | PEM P-384 public key (`SubjectPublicKeyInfo`, `-----BEGIN PUBLIC KEY-----`) to certify, at most 8192 bytes. |
+| `claims`            | `array`  | Optional, default `[]`. Standard attributes to write (see the table below), each from the session's [extra claim](#userpass) of the same name. Only attributes whose claim is present in the session are written; nothing is by default. |
+| `exclude_sub`       | `bool`   | Optional, default `false`. Leave `sub` out of the certificate. Requires at least one listed claim actually present in the session, since a certificate must identify its holder. |
+
+The request chooses which attributes to fill, never which claim fills them: an attribute
+always takes the extra claim of its own name, so the realm admin, who sets the extra claims,
+decides what each attribute says.
+
+| Attribute (= claim name) | Written to                                  | Max length |
+| ------------------------ | ------------------------------------------- | ---------- |
+| `organizationName`       | subject DN `O` (2.5.4.10)                   | 64         |
+| `title`                  | subject DN `title` (2.5.4.12)               | 64         |
+| `givenName`              | subject DN `givenName` (2.5.4.42)           | 32768      |
+| `surname`                | subject DN `SN` (2.5.4.4)                   | 32768      |
+| `pseudonym`              | subject DN `pseudonym` (2.5.4.65)           | 128        |
+| `serialNumber`           | subject DN `serialNumber` (2.5.4.5), PrintableString | 64 |
+| `email`                  | subjectAltName `rfc822Name`, RFC 5321 dot-atom mailbox | 255 |
+| `uri`                    | subjectAltName `uniformResourceIdentifier`, absolute URI of RFC 3986 characters | 255 |
+
+A claim value must be a JSON string or number (written as a string), non-empty, and within
+the attribute's maximum length in characters (the upper bounds of RFC 5280 Appendix A for the
+DN attributes). It must also be left unchanged by the RFC 4518 string preparation that DN
+comparison applies, case folding aside: no control or formatting characters (such as
+zero-width spaces, soft hyphens or bidi overrides), no whitespace other than U+0020, no
+leading, trailing or repeated space, and in Unicode normalization form KC (so no full-width
+letters, for example). The same holds for `sub` when it is the `CN`.
+
+The certificate contains:
+
+- **Subject:** the listed DN attributes, in the order of the table above, with `OU` after
+  `O`, then `CN`. `OU` is the method the session authenticated with (`username-password`,
+  `jwt`, `fido2`, `digital-credentials`, `client-certificate` or `saml`): the same `sub`
+  authenticated by two methods is two identities, and gets two distinct subjects. `CN` is
+  `sub` (64 characters at most). With `exclude_sub`, it is the hex SHA-256 of the certified
+  key's DER `SubjectPublicKeyInfo`: no claim ever fills the `CN`. DN comparison ignores case,
+  so two usernames of a realm differing only in case (possible with SQLite and PostgreSQL)
+  give equivalent subjects: a realm that uses `/certify` must not create such usernames.
+- **Issuer:** the realm's CA (`CN=<realm_id>`).
+- **Validity:** from 5 minutes before now (clock skew) to now plus the realm's
+  `certificate_max_age_seconds`, capped at the CA's own expiry.
+- **Serial number:** 128 random bits.
+- **Extensions:**
+  - `basicConstraints CA:FALSE` and `keyUsage digitalSignature` (both critical);
+  - subject and authority key identifiers;
+  - `subjectAltName`, when `email` or `uri` is written.
 
 **Response — `200 OK`**
 
 ```json
 {
-  "certificate": "eyJhbGciOiJFUzI1NiJ9..."
+  "certificate": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+  "ca_certificate": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
 }
 ```
 
-`certificate` is a compact JWS (`alg: ES256`) whose payload is a
-[`CertificateClaims`](#certificateclaims) object.
+| Field            | Type     | Description |
+| ---------------- | -------- | ----------- |
+| `certificate`    | `String` | The issued certificate, PEM |
+| `ca_certificate` | `String` | The realm's CA certificate that issued it, PEM (the same as `/.well-known/certify-ca/{realm_id}`; take the anchor from there, not from this response) |
 
-**Response — `400 Bad Request`** — `verification_key` missing, empty, not PEM-shaped
-(`-----BEGIN ...`/`-----END ...`), or longer than 8192 bytes; or `exclude_sub: true` while
-the requested/present intersection of `claims` is empty.
+**Response — `400 Bad Request`** in any of these cases:
+
+- `verification_key` is empty, longer than 8192 bytes, or not a PEM P-384
+  `SubjectPublicKeyInfo`;
+- `claims` names something other than an attribute of the table above;
+- a claim value is not a string or a number, or doesn't fit its attribute;
+- `sub` is longer than 64 characters or breaks the value rules above, without `exclude_sub`;
+- `exclude_sub: true` while no listed claim is present in the session.
 
 **Response — `401 Unauthorized`** — no valid session cookie.
 
-**Response — `500 Internal Server Error`** — certificate signing is not configured on this
-server (no `certificate_jwt_params`).
+**Response — `500 Internal Server Error`** — no `[certificate_ca_params]` on this server.
 
 ---
 
@@ -882,7 +957,7 @@ Create a username/password credential in a realm.
 | `password_input`   | `object` \| absent | How to set the password: `{ "plaintext": "<password>" }`, hashed with Argon2id by the server before storage; or `{ "hashed": "<PHC string>" }`, stored as-is — for provisioning a credential without ever sending its plaintext to this server, and must use exactly this server's own Argon2id cost parameters (`m=65536,t=3,p=4`). Rejected with `400` if it doesn't parse as PHC, isn't `argon2id`, or its cost parameters don't match exactly. Required on create.                            |
 | `change_password`  | `bool`             | When `true`, the next login returns the `"ChangePassword"` next step (and opens no session) until the password is changed, unless the realm allows expired passwords |
 | `roles`            | `String[]`         | Optional, default `[]`. RBAC roles assigned to this user, emitted in the session JWT's `roles` claim.                                         |
-| `extra_claims`     | `object` \| `null` | Optional. Arbitrary extra claims merged into the session JWT on username/password login, and selectively exposed via [`POST /certify`](#post-certifyrealmrealm_id)'s `claims` field. Rejected with `400` if it also uses a reserved claim name, or if its serialized size exceeds 4 KiB. |
+| `extra_claims`     | `object` \| `null` | Optional. Arbitrary extra claims merged into the session JWT on username/password login, and, when named like a certificate attribute (`email`, `serialNumber`, …), written into a [`POST /certify`](#post-certify) certificate that lists that attribute. Rejected with `400` if it also uses a reserved claim name, or if its serialized size exceeds 4 KiB. |
 
 **Response — `201 Created`** — created `UserPass` object.
 
@@ -1143,22 +1218,3 @@ The JWT payload returned by `GET /whoami`:
 Any keys from `UserPass.extra_claims` are also present as top-level claims for
 username/password sessions, and the attributes mapped by the realm's `attribute_claim_map`
 for SAML sessions.
-
-### `CertificateClaims`
-
-The JWT payload returned (base64url-encoded, inside the `certificate` field) by
-`POST /certify`. Deliberately a different shape from `ClientClaims` — no `roles`, no
-`as_*`-prefixed names — and signed with a different key, so it cannot be confused with, or
-substituted for, a session token.
-
-| Claim               | Type     | Description                             |
-| -------------------- | -------- | ---------------------------------------- |
-| `realm_id`           | `String` | Realm the caller authenticated to        |
-| `sub`                | `String` \| absent | Subject (authenticated username). Absent when the request set `exclude_sub: true`. |
-| `auth_scheme`        | `String` | Auth scheme used to establish the session (`up`/`jwt`/`cc`/`f2`/`dc`/`sa`) |
-| `verification_key`   | `String` | The certified PEM public key             |
-| `iat`                | `i64`    | Issued-at (Unix seconds)                 |
-| `exp`                | `i64`    | Expiration (Unix seconds) — realm's `certificate_max_age_seconds` |
-
-Any names listed in the `/certify` request's `claims` field are also present as top-level
-claims, copied from the session's own extra claims.

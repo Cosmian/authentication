@@ -241,9 +241,9 @@ authVerifier:
     # tls.key (PKCS#8 private key) and tls.crt (public key or certificate PEM).
     existingSecret: ''
 
-  certificateJwt:
-    # -- Optional Secret with the EC P-256 key pair signing POST /certify
-    # certificates (same tls.key / tls.crt layout). /certify is disabled when empty.
+  certifyCa:
+    # -- Optional Secret with the master key of POST /certify in tls.key (PKCS#8 P-384
+    # private key): each realm's CA is derived from it. /certify is disabled when empty.
     existingSecret: ''
 
   database:

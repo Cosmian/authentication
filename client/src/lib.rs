@@ -28,6 +28,9 @@ pub use dto::{
     AppRoleSecretIdResponse,
     AppTokenData,
     AppTokenLookupResponse,
+    CertAttribute,
+    CertifyRequest,
+    CertifyResponse,
     DeleteSessionsRequest,
     GetSessionRequest,
     GetSessionRequest as GetSessionWithActionRequest,
@@ -51,9 +54,9 @@ pub use dto::{
 mod models;
 pub use models::{
     ADMIN_REALM, Admin, AuthPrivateClaims, AuthScheme, AuthenticatedClientScheme,
-    AuthenticationNextStep, AuthenticationResult, AuthorizationClaims, CertificateClaims,
-    ClientClaims, LoginRequest, PasswordInput, Realm, RegisteredClaims, SessionData, UserPass,
-    reject_reserved_claim_names, validate_extra_claims_size,
+    AuthenticationNextStep, AuthenticationResult, AuthorizationClaims, ClientClaims, LoginRequest,
+    PasswordInput, Realm, RegisteredClaims, SessionData, UserPass, reject_reserved_claim_names,
+    validate_extra_claims_size,
 };
 
 mod params;

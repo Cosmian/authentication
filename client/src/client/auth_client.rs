@@ -13,8 +13,8 @@ use crate::{
     dto::{
         AppAuthResponse, AppRoleDestroySecretIdRequest, AppRoleListRolesResponse,
         AppRoleRoleConfigResponse, AppRoleRoleIdResponse, AppRoleRoleRequest,
-        AppRoleSecretIdRequest, AppRoleSecretIdResponse, AppTokenLookupResponse,
-        DeleteSessionsRequest, GetSessionRequest, GetSessionsForClientsRequest,
+        AppRoleSecretIdRequest, AppRoleSecretIdResponse, AppTokenLookupResponse, CertifyRequest,
+        CertifyResponse, DeleteSessionsRequest, GetSessionRequest, GetSessionsForClientsRequest,
         GetSessionsForClientsResponse, K8sListRolesResponse, K8sLoginRequest,
         K8sRoleConfigResponse, K8sRoleRequest, SessionInfo, SessionsAction, TotpGenerateRequest,
         TotpGenerateResponse, TotpVerifyRequest, VaultUserpassLoginRequest, Version,
@@ -399,10 +399,37 @@ impl AuthClient {
     /// Fetch this server's SAML SP metadata XML for `realm_id` (`GET /saml/{realm_id}/metadata`),
     /// to import into the realm's IdP. The login and ACS endpoints are browser-only.
     pub async fn get_saml_metadata(&self, realm_id: &str) -> AuthResult<String> {
-        let url = format!("{}/saml/{}/metadata", self.base_url, realm_id);
+        self.get_text(&["saml", realm_id, "metadata"]).await
+    }
+
+    /// Certify a P-384 verification key under the current session (`POST /certify`): returns
+    /// an X.509 certificate issued by the session realm's CA, and that CA.
+    pub async fn certify(&self, request: &CertifyRequest) -> AuthResult<CertifyResponse> {
+        self.post("/certify", request).await
+    }
+
+    /// Fetch the `/certify` CA certificate of `realm_id` (`GET /.well-known/certify-ca/{realm_id}`),
+    /// PEM: the realm's trust anchor.
+    pub async fn get_certify_ca(&self, realm_id: &str) -> AuthResult<String> {
+        self.get_text(&[".well-known", "certify-ca", realm_id])
+            .await
+    }
+
+    /// GET the path made of `segments` under the base URL, each segment percent-encoded so
+    /// that a value such as a realm ID stays one segment, and return the response body as
+    /// text, failing on a non-2xx status.
+    async fn get_text(&self, segments: &[&str]) -> AuthResult<String> {
+        let mut url = Url::parse(&self.base_url)
+            .map_err(|e| AuthError::Generic(format!("invalid base URL: {e}")))?;
+
+        url.path_segments_mut()
+            .map_err(|()| AuthError::Generic(format!("base URL {} has no path", self.base_url)))?
+            .pop_if_empty()
+            .extend(segments);
+
         let response = self
             .client
-            .get(&url)
+            .get(url)
             .send()
             .await
             .map_err(|e| AuthError::Generic(format!("GET request failed: {e}")))?;

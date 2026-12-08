@@ -36,6 +36,7 @@ const TEST_MATERIAL_FINGERPRINTS: &[&str] = &[
     "0c84f6d9385b8aee7fd3507e92a35879b9f821d43defd51f6ec2bdf2e862e479", // ec/auth.user2.cert.pem
     "960d24bc1ff05ccb52a86b3e6a3ccd44b3d6c61201f3ba30b058ba64824f95e6", // ec/auth.user2.cert.pem
     "64f32f17050000c3840e4f63bbd062959fdf3f0d993d5dbe09e1d16de962e8c3", // ec/auth.user2.key.pem
+    "465163bbcba7381cf6c3dfd52547440f93c430fad10dd0e8d91f6a7183f9dcd0", // ec/certify-master.key.pem
     "75106b21e55ae6c13cf5548406061283742b00f3abd5d9a926f7b55c0b108326", // rsa/auth.ca.pem
     "7d8ee5d293988fc1ea56de40313fa928a6bf9528f3310a0f37ccb13c4860553c", // rsa/auth.ca.pem
     "202ce0342f0b80dc9ee2021fc695a8807b10dd590d5ad06b76b4356075ab4dd7", // rsa/auth.root.key.pem
@@ -73,7 +74,10 @@ fn pem_fingerprints(pem: &str) -> BTreeSet<String> {
                 if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&body) {
                     let spki = match label {
                         "CERTIFICATE" => Certificate::from_der(&der).ok().and_then(|cert| {
-                            cert.tbs_certificate.subject_public_key_info.to_der().ok()
+                            cert.tbs_certificate()
+                                .subject_public_key_info()
+                                .to_der()
+                                .ok()
                         }),
                         "PUBLIC KEY" => Some(der),
                         _ => None,
@@ -126,15 +130,8 @@ fn configured_key_files(params: &ServerParams) -> Vec<(&'static str, &str)> {
             jwt.jwt_ec_public_key.as_str(),
         ));
     }
-    if let Some(cert) = &params.certificate_jwt_params {
-        files.push((
-            "certificate_jwt_params.cert_ec_private_key",
-            cert.cert_ec_private_key.as_str(),
-        ));
-        files.push((
-            "certificate_jwt_params.cert_ec_public_key",
-            cert.cert_ec_public_key.as_str(),
-        ));
+    if let Some(ca) = &params.certificate_ca_params {
+        files.push(("certificate_ca_params.master_key", ca.master_key.as_str()));
     }
     if let Some(saml) = &params.saml_sp_params {
         files.push((

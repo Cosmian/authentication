@@ -25,6 +25,7 @@ A fully commented sample configuration is provided in `auth_verifier.toml` at th
   - [TLS Configuration](#tls-configuration)
     - [Generating certificates](#generating-certificates)
   - [Session JWT Keys](#session-jwt-keys)
+  - [Certificate Master Key](#certificate-master-key)
   - [Vault Userpass Login](#vault-userpass-login)
   - [Login Protection](#login-protection)
   - [SAML Service Provider Key](#saml-service-provider-key)
@@ -142,6 +143,27 @@ Generate a dedicated JWT key pair:
 ```bash
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out jwt.key.pem
 openssl ec -in jwt.key.pem -pubout -out jwt.pub.pem
+```
+
+---
+
+## Certificate Master Key
+
+`POST /certify` issues X.509 certificates from a self-signed ECDSA P-384 CA per realm, whose
+certificate `GET /.well-known/certify-ca/{realm_id}` publishes as the realm's trust anchor
+(see [`api_reference.md`](api_reference.md#get-well-knowncertify-carealm_id)). Each realm's
+CA key is derived from one master key and the realm ID, so nothing is stored and every
+replica serves the same CAs. Replacing the master key replaces every realm's CA; use one
+master key per environment. Without this section, both endpoints return `500`.
+
+```toml
+[certificate_ca_params]
+# Path to the master key: a PKCS#8 PEM P-384 private key, separate from the TLS and JWT keys.
+master_key = "/etc/cosmian/certify-master.key.pem"
+```
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp384r1 -out certify-master.key.pem
 ```
 
 ---
@@ -429,7 +451,7 @@ accepted them, is corrected at startup, and `PUT /admins/realms/_` with
 ## Public Test Keys
 
 `server/src/tests/certificates` holds TLS, JWT and SAML keys whose private halves are public. The
-server **refuses to start** when `tls_params`, `session_jwt_params`, `certificate_jwt_params` or
+server **refuses to start** when `tls_params`, `session_jwt_params`, `certificate_ca_params` or
 `saml_sp_params` point at them (they are recognised by fingerprint, whatever the file is called),
 unless the development-only flag below is set:
 

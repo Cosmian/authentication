@@ -428,9 +428,9 @@ components:
           description: |
             Arbitrary extra claims set by the realm admin at enrollment. Merged into the
             session JWT's top-level claims on username/password login only (other auth
-            schemes never source claims from a UserPass row). Selectively exposed via
-            POST /certify when explicitly named in that request's `claims` field. Rejected
-            with 400 if its serialized size exceeds 4 KiB.
+            schemes never source claims from a UserPass row). A claim named like a
+            CertAttribute fills that attribute of a POST /certify certificate when the request
+            lists it. Rejected with 400 if its serialized size exceeds 4 KiB.
           example: {as_registrant: acme-corp}
     SessionInfo:
       type: object
@@ -534,73 +534,71 @@ components:
           example: my-service
       additionalProperties: true
 
+    CertAttribute:
+      type: string
+      description: |
+        Standard X.509 subject DN or subjectAltName (email, uri) attribute of a POST /certify
+        certificate, filled from the session extra claim of the same name (see the API
+        reference for the bounds of each value). There is no organizationalUnitName: the
+        certificate's OU is the method the session authenticated with.
+      enum:
+        - organizationName
+        - title
+        - givenName
+        - surname
+        - pseudonym
+        - serialNumber
+        - email
+        - uri
+
     CertifyRequest:
       type: object
       required: [verification_key]
       properties:
         verification_key:
           type: string
-          description: PEM-encoded public key to certify.
+          description: >
+            PEM P-384 public key (SubjectPublicKeyInfo) to certify, at most 8192 bytes. No
+            proof of possession of the private key is required.
           example: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
         claims:
           type: array
           items:
-            type: string
+            $ref: '#/components/schemas/CertAttribute'
           default: []
           description: |
-            Names of the session's extra claims (set via UserPass.extra_claims at
-            enrollment) to copy into the issued certificate. Only claims both requested
-            here and present in the session are included — nothing is copied by default.
-          example: [as_registrant]
+            Attributes to write, each from the session extra claim of the same name (set via
+            UserPass.extra_claims at enrollment). Only attributes whose claim is present in
+            the session are written — nothing is by default. A claim value must be a
+            non-empty string or number fitting its attribute, in NFKC, without control or
+            formatting characters, whitespace other than U+0020, or leading, trailing or
+            repeated spaces (the same holds for `sub`).
+          example: [serialNumber, email]
         exclude_sub:
           type: boolean
           default: false
           description: |
-            Omit `sub` (the authenticated username) from the certificate, for callers who
-            consider it sensitive. Only allowed when the requested/present intersection of
-            `claims` is non-empty — rejected with 400 otherwise, since a certificate must
-            identify its holder by at least one claim.
+            Leave `sub` (the authenticated username) out of the certificate: its CN is then
+            the hex SHA-256 of the certified key's DER SubjectPublicKeyInfo. Rejected with 400
+            unless a listed claim is present in the session, since a certificate must identify
+            its holder.
 
     CertifyResponse:
       type: object
-      required: [certificate]
+      required: [certificate, ca_certificate]
       properties:
         certificate:
           type: string
           description: >
-            Compact JWS (alg ES256) whose payload is a CertificateClaims object, signed with
-            a key distinct from the session JWT key.
-          example: eyJhbGciOiJFUzI1NiJ9...
-
-    CertificateClaims:
-      type: object
-      description: >
-        Payload of the JWS returned by POST /certify. Distinct shape from ClientClaims —
-        no `roles`, no `as_*`-prefixed names — so a certificate can never be confused
-        with, or substituted for, a session token. Any properties beyond those listed
-        below are claims explicitly requested via CertifyRequest.claims.
-      properties:
-        realm_id:
+            The issued X.509 certificate, PEM, issued by the session realm's CA, with only
+            standard fields, signed with ecdsa-with-SHA384.
+          example: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+        ca_certificate:
           type: string
-          example: my-service
-        sub:
-          type: string
-          nullable: true
-          description: 'Absent when the request set `exclude_sub: true`.'
-          example: alice
-        auth_scheme:
-          $ref: '#/components/schemas/AuthScheme'
-        verification_key:
-          type: string
-        iat:
-          type: integer
-          format: int64
-          example: 1744996400
-        exp:
-          type: integer
-          format: int64
-          example: 1776532400
-      additionalProperties: true
+          description: >
+            The realm's self-signed CA certificate that issued it, PEM (the one served by
+            /.well-known/certify-ca/{realm_id}).
+          example: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
 
     GetSessionRequest:
       type: object
@@ -1443,17 +1441,11 @@ paths:
       summary: Certify a verification key under the current session's identity
       operationId: certify
       description: |
-        Issues a long-lived, ES256-signed certificate binding the caller's realm_id, sub and
-        auth_scheme to a caller-supplied verification key. Signed with a dedicated
-        certificate signing key, distinct from the session JWT key, so the result cannot be
-        presented back as a session cookie/token.
-      parameters:
-        - name: realm
-          in: query
-          required: true
-          schema:
-            type: string
-          example: my-service
+        Issues a standard X.509 v3 certificate for a caller-supplied P-384 key, signed with
+        ecdsa-with-SHA384 by the session realm's CA (see /.well-known/certify-ca/{realm_id}).
+        Subject CN is the session's sub (unless exclude_sub); each attribute listed in
+        `claims` takes the session extra claim of the same name. No proof of possession of
+        the key is required. The realm comes from the session, never from the request.
       security:
         - cookieAuth: []
       requestBody:
@@ -1471,43 +1463,39 @@ paths:
                 $ref: '#/components/schemas/CertifyResponse'
         '400':
           description: >
-            verification_key missing, empty, not PEM-shaped (-----BEGIN .../-----END ...),
-            or longer than 8192 bytes.
+            verification_key empty, longer than 8192 bytes, or not a PEM P-384
+            SubjectPublicKeyInfo; `claims` naming something other than a CertAttribute; a
+            claim value that is not a string or number, or doesn't fit its attribute; sub over
+            64 characters without exclude_sub; or exclude_sub with no listed claim present in
+            the session.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
-          description: Certificate signing is not configured on this server.
+          description: No certificate_ca_params on this server.
 
-  /.well-known/certificate-jwks.json:
+  /.well-known/certify-ca/{realm_id}:
     get:
       tags: [Public]
-      summary: JSON Web Key Set for the certificate signing key
-      operationId: getCertificateJwks
+      summary: Certificate of a realm's /certify CA
+      operationId: getCertifyCa
       description: >
-        Separate JWKS document from /.well-known/jwks.json, for the key used to sign
-        certificates issued by POST /certify.
+        The realm's self-signed ECDSA P-384 CA certificate (CN=realm_id, CA:TRUE, pathlen 0),
+        PEM: the trust anchor to pin for certificates of this realm. Its key is derived from
+        the server's master key and the realm ID, so it is the same on every call, restart
+        and replica.
+      parameters:
+        - $ref: '#/components/parameters/realmId'
       responses:
         '200':
-          description: JWKS document containing the certificate signing public key.
+          description: PEM certificate of the realm CA.
           content:
-            application/json:
+            application/pem-certificate-chain:
               schema:
-                type: object
-                properties:
-                  keys:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        kty: {type: string}
-                        crv: {type: string}
-                        use: {type: string}
-                        alg: {type: string}
-                        kid: {type: string}
-                        x: {type: string}
-                        y: {type: string}
+                type: string
         '404':
-          description: Certificate signing is not configured on this server.
+          description: No such realm.
+        '500':
+          description: No certificate_ca_params on this server.
 
   /sessions:
     delete:
