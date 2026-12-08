@@ -78,6 +78,20 @@ pub async fn create_userpass(
 
     userpass.realm = realm_id.clone();
 
+    // A username is lowercase ASCII: two usernames of a realm then never differ only in case,
+    // which identity comparisons ignoring case (such as X.509 subject names) could not tell apart.
+    if userpass.username.is_empty()
+        || !userpass
+            .username
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._@+-".contains(&b))
+    {
+        return Err(AuthError::BadRequest(format!(
+            "username '{}' must be non-empty and use only lowercase ASCII letters, digits and . _ @ + -",
+            userpass.username
+        )));
+    }
+
     if let Some(extra_claims) = &userpass.extra_claims {
         reject_reserved_claim_names(extra_claims.keys())?;
         validate_extra_claims_size(extra_claims)?;

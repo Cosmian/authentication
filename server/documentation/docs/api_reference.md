@@ -239,9 +239,9 @@ The certificate contains:
   `jwt`, `fido2`, `digital-credentials`, `client-certificate` or `saml`): the same `sub`
   authenticated by two methods is two identities, and gets two distinct subjects. `CN` is
   `sub` (64 characters at most). With `exclude_sub`, it is the hex SHA-256 of the certified
-  key's DER `SubjectPublicKeyInfo`: no claim ever fills the `CN`. DN comparison ignores case,
-  so two usernames of a realm differing only in case (possible with SQLite and PostgreSQL)
-  give equivalent subjects: a realm that uses `/certify` must not create such usernames.
+  key's DER `SubjectPublicKeyInfo`: no claim ever fills the `CN`. Usernames are lowercase
+  ASCII, so two of them never give subjects that DN comparison, which ignores case, finds
+  equal.
 - **Issuer:** the realm's CA (`CN=<realm_id>`).
 - **Validity:** from 5 minutes before now (clock skew) to now plus the realm's
   `certificate_max_age_seconds`, capped at the CA's own expiry.
@@ -952,7 +952,7 @@ Create a username/password credential in a realm.
 | Field              | Type               | Description                                                                                                                                  |
 | ------------------ | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `realm`            | `String`           | Realm ID (must match path parameter)                                                                                                          |
-| `username`         | `String`           | Credential username                                                                                                                            |
+| `username`         | `String`           | Credential username: lowercase ASCII letters, digits and `._@+-` only, so that two usernames of a realm never differ only in case. Rejected with `400` otherwise. |
 | `password_hash`    | `String`           | Server-computed stored password hash (a PHC string). Ignored on input — use `password_input` instead. Always empty in responses.              |
 | `password_input`   | `object` \| absent | How to set the password: `{ "plaintext": "<password>" }`, hashed with Argon2id by the server before storage; or `{ "hashed": "<PHC string>" }`, stored as-is — for provisioning a credential without ever sending its plaintext to this server, and must use exactly this server's own Argon2id cost parameters (`m=65536,t=3,p=4`). Rejected with `400` if it doesn't parse as PHC, isn't `argon2id`, or its cost parameters don't match exactly. Required on create.                            |
 | `change_password`  | `bool`             | When `true`, the next login returns the `"ChangePassword"` next step (and opens no session) until the password is changed, unless the realm allows expired passwords |
@@ -960,6 +960,9 @@ Create a username/password credential in a realm.
 | `extra_claims`     | `object` \| `null` | Optional. Arbitrary extra claims merged into the session JWT on username/password login, and, when named like a certificate attribute (`email`, `serialNumber`, …), written into a [`POST /certify`](#post-certify) certificate that lists that attribute. Rejected with `400` if it also uses a reserved claim name, or if its serialized size exceeds 4 KiB. |
 
 **Response — `201 Created`** — created `UserPass` object.
+
+**Response — `400 Bad Request`** — `username` is empty or not made of lowercase ASCII
+letters, digits and `._@+-`; or `password_input` or `extra_claims` is invalid (see above).
 
 **Response — `409 Conflict`** — a credential for this `(realm, username)` already exists,
 including on a byte-for-byte resubmission of the same data: telling the two cases apart

@@ -7,7 +7,7 @@ use crate::{
     tests::TEST_BOOTSTRAP_ADMIN_PASSWORD,
     tests::{
         get_default_server_params,
-        helpers::{authenticate_as_admin, create_userpass, is_http},
+        helpers::{authenticate_as_admin, create_userpass, is_http, test_userpass_realm},
         init_test_logging, start_default_test_server, start_test_server,
     },
 };
@@ -640,6 +640,52 @@ async fn test_create_userpass_then_authenticate() -> AuthResult<()> {
     assert!(result.session_id.is_some(), "Expected a session ID");
     assert!(cookie.is_some(), "Expected a session cookie");
     info!("create_userpass → login round-trip succeeded");
+
+    ctx.stop_server().await
+}
+
+/// A username outside lowercase ASCII letters, digits and `._@+-` is refused with 400, so two
+/// usernames of a realm never differ only in case.
+#[actix_web::test]
+async fn test_create_userpass_requires_a_lowercase_ascii_username() -> AuthResult<()> {
+    init_test_logging(None);
+    let ctx = start_default_test_server().await?;
+    let admin = authenticate_as_admin(&ctx).await?;
+
+    let realm_id = "lowercase_username_realm";
+    admin
+        .create_realm_as_super_admin(&test_userpass_realm(realm_id))
+        .await?;
+
+    for refused in [
+        "",
+        "Alice",
+        "ALICE",
+        "élise",
+        "alice smith",
+        "alice/bob",
+        "alice\u{0}",
+    ] {
+        let result = admin
+            .create_admin_credentials_in_realm(
+                realm_id,
+                &create_userpass(realm_id, refused, "supersecret123!", false)?,
+            )
+            .await;
+        assert!(is_http(&result, 400), "'{refused}': {result:?}");
+    }
+
+    admin
+        .create_admin_credentials_in_realm(
+            realm_id,
+            &create_userpass(
+                realm_id,
+                "first.last+tag_1@acme-corp.com",
+                "supersecret123!",
+                false,
+            )?,
+        )
+        .await?;
 
     ctx.stop_server().await
 }

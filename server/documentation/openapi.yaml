@@ -393,6 +393,10 @@ components:
           example: my-service
         username:
           type: string
+          pattern: '^[a-z0-9._@+-]+$'
+          description: |
+            Lowercase ASCII letters, digits and `._@+-` only, so that two usernames of a realm
+            never differ only in case. Rejected with 400 on create otherwise.
           example: alice
         password_hash:
           type: string
@@ -2119,6 +2123,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserPass'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
