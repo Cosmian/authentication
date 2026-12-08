@@ -279,7 +279,7 @@ pub async fn certify(
 
     let spki = p384::PublicKey::from_public_key_pem(verification_key)
         .ok()
-        .and_then(|key| SubjectPublicKeyInfoOwned::from_key(key).ok())
+        .and_then(|key| SubjectPublicKeyInfoOwned::from_key(&key).ok())
         .ok_or_else(|| {
             AuthError::BadRequest(
                 "verification_key must be a PEM P-384 public key (SubjectPublicKeyInfo)"

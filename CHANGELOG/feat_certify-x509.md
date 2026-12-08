@@ -9,6 +9,7 @@
 
 ## Refactor
 
+- `x509-cert` moves to 0.3 and `sha2` to 0.11, the RustCrypto generation of `p384` 0.14 used by `/certify`, whose `crypto-bigint` 0.7 is not affected by RUSTSEC-2026-0387 (non-constant-time arithmetic in `crypto-bigint` 0.5).
 - **Breaking:** removed `GET /.well-known/certificate-jwks.json` and `CertificateClaims`, since there is no certificate JWT any more.
 - `realm_id`, `auth_scheme` and `verification_key` are no longer reserved extra claim names, since they were reserved only as `CertificateClaims` fields, and the admin UI's reserved list is updated to match (no other admin UI impact).
 

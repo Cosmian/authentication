@@ -127,11 +127,9 @@ fn verifies(anchor: &str, untrusted: &[&str], leaf: &str) -> bool {
 
 /// The values of a subject DN attribute.
 fn dn_values(cert: &Certificate, oid: ObjectIdentifier) -> Vec<String> {
-    cert.tbs_certificate
-        .subject
-        .0
+    cert.tbs_certificate()
+        .subject()
         .iter()
-        .flat_map(|rdn| rdn.0.iter())
         .filter(|atv| atv.oid == oid)
         .map(|atv| {
             atv.value
@@ -148,16 +146,16 @@ fn dn_values(cert: &Certificate, oid: ObjectIdentifier) -> Vec<String> {
 }
 
 fn extension(cert: &Certificate, oid: ObjectIdentifier) -> Option<&[u8]> {
-    cert.tbs_certificate
-        .extensions
-        .iter()
+    cert.tbs_certificate()
+        .extensions()
+        .into_iter()
         .flatten()
         .find(|ext| ext.extn_id == oid)
         .map(|ext| ext.extn_value.as_bytes())
 }
 
 fn validity(cert: &Certificate) -> Duration {
-    let validity = cert.tbs_certificate.validity;
+    let validity = cert.tbs_certificate().validity();
 
     validity.not_after.to_unix_duration() - validity.not_before.to_unix_duration()
 }
@@ -205,19 +203,19 @@ async fn test_certify_issues_x509_verified_by_realm_ca() -> AuthResult<()> {
     assert_eq!(dn_values(&leaf, CN), vec!["admin"]);
     assert_eq!(dn_values(&realm_ca, CN), vec![ADMIN_REALM]);
     assert_eq!(
-        realm_ca.tbs_certificate.issuer,
-        realm_ca.tbs_certificate.subject
+        realm_ca.tbs_certificate().issuer(),
+        realm_ca.tbs_certificate().subject()
     );
     assert_eq!(
-        leaf.tbs_certificate.issuer,
-        realm_ca.tbs_certificate.subject
+        leaf.tbs_certificate().issuer(),
+        realm_ca.tbs_certificate().subject()
     );
-    assert_eq!(leaf.signature_algorithm.oid, ECDSA_WITH_SHA384);
-    assert_eq!(realm_ca.signature_algorithm.oid, ECDSA_WITH_SHA384);
+    assert_eq!(leaf.signature_algorithm().oid, ECDSA_WITH_SHA384);
+    assert_eq!(realm_ca.signature_algorithm().oid, ECDSA_WITH_SHA384);
     assert_eq!(
         realm_ca
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .algorithm
             .parameters
             .as_ref()
@@ -225,8 +223,8 @@ async fn test_certify_issues_x509_verified_by_realm_ca() -> AuthResult<()> {
         Some(SECP384R1)
     );
     assert_eq!(
-        leaf.tbs_certificate
-            .subject_public_key_info
+        leaf.tbs_certificate()
+            .subject_public_key_info()
             .to_der()
             .expect("encode SPKI"),
         key.public_key_to_der().expect("DER")
@@ -558,11 +556,10 @@ async fn test_certify_copies_only_requested_and_present_extra_claims() -> AuthRe
         .await?;
     let leaf = parse(&response.certificate);
     let dn_order: Vec<ObjectIdentifier> = leaf
-        .tbs_certificate
-        .subject
-        .0
+        .tbs_certificate()
+        .subject()
         .iter()
-        .flat_map(|rdn| rdn.0.iter().map(|atv| atv.oid))
+        .map(|atv| atv.oid)
         .collect();
 
     assert_eq!(dn_order, vec![O, OU, SERIAL_NUMBER, CN]);

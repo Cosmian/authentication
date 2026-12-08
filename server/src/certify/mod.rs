@@ -21,12 +21,13 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use x509_cert::Certificate;
 use x509_cert::attr::AttributeTypeAndValue;
-use x509_cert::builder::{Builder, CertificateBuilder, Profile};
-use x509_cert::der::asn1::{
-    Ia5String, ObjectIdentifier, PrintableStringRef, SetOfVec, UtcTime, Utf8StringRef,
-};
+use x509_cert::builder::profile::BuilderProfile;
+use x509_cert::builder::{self, Builder, CertificateBuilder};
+use x509_cert::certificate::TbsCertificate;
+use x509_cert::der::asn1::{Ia5String, ObjectIdentifier, PrintableStringRef, Utf8StringRef};
 use x509_cert::der::referenced::OwnedToRef;
 use x509_cert::der::{Any, Encode, EncodePem, pem::LineEnding};
+use x509_cert::ext::Extension;
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{
     AuthorityKeyIdentifier, BasicConstraints, KeyUsage, KeyUsages, SubjectAltName,
@@ -34,7 +35,7 @@ use x509_cert::ext::pkix::{
 };
 use x509_cert::name::{Name, RdnSequence, RelativeDistinguishedName};
 use x509_cert::serial_number::SerialNumber;
-use x509_cert::spki::SubjectPublicKeyInfoOwned;
+use x509_cert::spki::{SubjectPublicKeyInfoOwned, SubjectPublicKeyInfoRef};
 use x509_cert::time::{Time, Validity};
 use zeroize::Zeroizing;
 
@@ -146,19 +147,19 @@ impl CertifyCa {
             (signing_key, serial)
         };
 
-        let spki =
-            SubjectPublicKeyInfoOwned::from_key(*signing_key.verifying_key()).x509_fault()?;
+        let spki = SubjectPublicKeyInfoOwned::from_key(signing_key.verifying_key()).x509_fault()?;
 
         let mut builder = CertificateBuilder::new(
-            Profile::Manual { issuer: None },
-            SerialNumber::new(&serial).x509_fault()?,
-            Validity {
-                not_before: RealmCa::time(UNIX_EPOCH + REALM_CA_NOT_BEFORE)?,
-                not_after: Time::INFINITY,
+            ExplicitProfile {
+                subject: RealmCa::name(&[(COMMON_NAME_OID, realm_id)])?,
+                issuer: None,
             },
-            RealmCa::name(&[(COMMON_NAME_OID, realm_id)])?,
+            SerialNumber::new(&serial).x509_fault()?,
+            Validity::new(
+                Time::try_from(UNIX_EPOCH + REALM_CA_NOT_BEFORE).x509_fault()?,
+                Time::INFINITY,
+            ),
             spki.clone(),
-            &signing_key,
         )
         .x509_fault()?;
 
@@ -175,7 +176,9 @@ impl CertifyCa {
             .add_extension(&SubjectKeyIdentifier::try_from(spki.owned_to_ref()).x509_fault()?)
             .x509_fault()?;
 
-        let certificate = builder.build::<DerSignature>().x509_fault()?;
+        let certificate = builder
+            .build::<_, DerSignature>(&signing_key)
+            .x509_fault()?;
 
         let realm_ca = Arc::new(RealmCa {
             signing_key,
@@ -240,37 +243,32 @@ impl RealmCa {
 
         let now = SystemTime::now();
 
-        let ca_not_after = self
-            .certificate
-            .tbs_certificate
-            .validity
-            .not_after
-            .to_system_time();
+        let ca = self.certificate.tbs_certificate();
+        let ca_not_after = ca.validity().not_after.to_system_time();
 
-        let validity = Validity {
-            not_before: Self::time(now - CLOCK_SKEW)?,
-            not_after: Self::time(
+        let validity = Validity::new(
+            Time::try_from(now - CLOCK_SKEW).x509_fault()?,
+            Time::try_from(
                 now.checked_add(ttl)
                     .map_or(ca_not_after, |end| end.min(ca_not_after)),
-            )?,
-        };
+            )
+            .x509_fault()?,
+        );
 
         let mut serial = [0_u8; 16];
 
         rng.fill_bytes(&mut serial);
 
-        let issuer_spki = &self.certificate.tbs_certificate.subject_public_key_info;
         let subject_key_id = SubjectKeyIdentifier::try_from(spki.owned_to_ref()).x509_fault()?;
 
         let mut builder = CertificateBuilder::new(
-            Profile::Manual {
-                issuer: Some(self.certificate.tbs_certificate.subject.clone()),
+            ExplicitProfile {
+                subject: Self::name(&dn)?,
+                issuer: Some(ca.subject().clone()),
             },
             SerialNumber::new(&serial).x509_fault()?,
             validity,
-            Self::name(&dn)?,
             spki,
-            &self.signing_key,
         )
         .x509_fault()?;
 
@@ -287,7 +285,8 @@ impl RealmCa {
         builder.add_extension(&subject_key_id).x509_fault()?;
         builder
             .add_extension(
-                &AuthorityKeyIdentifier::try_from(issuer_spki.owned_to_ref()).x509_fault()?,
+                &AuthorityKeyIdentifier::try_from(ca.subject_public_key_info().owned_to_ref())
+                    .x509_fault()?,
             )
             .x509_fault()?;
 
@@ -296,18 +295,9 @@ impl RealmCa {
         }
 
         builder
-            .build::<DerSignature>()
+            .build::<_, DerSignature>(&self.signing_key)
             .x509_fault()?
             .to_pem(LineEnding::LF)
-            .x509_fault()
-    }
-
-    /// `at` as an X.509 `Time`: UTCTime through 2049, GeneralizedTime from 2050 (RFC 5280
-    /// section 4.1.2.5).
-    fn time(at: SystemTime) -> AuthResult<Time> {
-        UtcTime::from_system_time(at)
-            .map(Time::UtcTime)
-            .or_else(|_| Time::try_from(at))
             .x509_fault()
     }
 
@@ -326,12 +316,37 @@ impl RealmCa {
 
             let atv = AttributeTypeAndValue { oid: *oid, value };
 
-            rdns.push(RelativeDistinguishedName(
-                SetOfVec::try_from(vec![atv]).x509_fault()?,
-            ));
+            rdns.push(RelativeDistinguishedName::try_from(vec![atv]).x509_fault()?);
         }
 
-        Ok(RdnSequence(rdns))
+        Ok(Name::hazmat_from_rdn_sequence(RdnSequence::from(rdns)))
+    }
+}
+
+/// Certificate builder profile with an explicit subject and issuer (the subject itself when
+/// `None`, for a self-signed certificate) and no extension of its own: each certificate adds
+/// its extensions explicitly.
+struct ExplicitProfile {
+    subject: Name,
+    issuer: Option<Name>,
+}
+
+impl BuilderProfile for ExplicitProfile {
+    fn get_issuer(&self, subject: &Name) -> Name {
+        self.issuer.clone().unwrap_or_else(|| subject.clone())
+    }
+
+    fn get_subject(&self) -> Name {
+        self.subject.clone()
+    }
+
+    fn build_extensions(
+        &self,
+        _spk: SubjectPublicKeyInfoRef<'_>,
+        _issuer_spk: SubjectPublicKeyInfoRef<'_>,
+        _tbs: &TbsCertificate,
+    ) -> builder::Result<Vec<Extension>> {
+        Ok(Vec::new())
     }
 }
 
@@ -540,6 +555,7 @@ impl<T, E: Display> X509Fault<T> for Result<T, E> {
 
 #[cfg(test)]
 mod tests {
+    use p384::elliptic_curve::Generate;
     use p384::pkcs8::EncodePublicKey;
     use rand_core::OsRng;
     use serde_json::json;
@@ -550,7 +566,7 @@ mod tests {
     const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/certificates");
 
     fn random_spki() -> SubjectPublicKeyInfoOwned {
-        let pem = SigningKey::random(&mut OsRng)
+        let pem = SigningKey::generate()
             .verifying_key()
             .to_public_key_pem(LineEnding::LF)
             .expect("PEM");
@@ -717,7 +733,7 @@ mod tests {
             )
             .expect("issued");
         let leaf = Certificate::from_pem(leaf.as_bytes()).expect("PEM");
-        assert_eq!(leaf.tbs_certificate.validity.not_after, Time::INFINITY);
+        assert_eq!(leaf.tbs_certificate().validity().not_after, Time::INFINITY);
     }
 
     /// The same `sub` authenticated by two methods gives two subjects, told apart by their OU,
@@ -749,17 +765,20 @@ mod tests {
         let saml = issue(AuthScheme::Saml);
 
         assert_eq!(
-            userpass.tbs_certificate.subject.to_string(),
+            userpass.tbs_certificate().subject().to_string(),
             "CN=alice,OU=username-password"
         );
-        assert_eq!(saml.tbs_certificate.subject.to_string(), "CN=alice,OU=saml");
+        assert_eq!(
+            saml.tbs_certificate().subject().to_string(),
+            "CN=alice,OU=saml"
+        );
 
-        let validity = &userpass.tbs_certificate.validity;
+        let validity = &userpass.tbs_certificate().validity();
 
         assert!(matches!(validity.not_before, Time::UtcTime(_)));
         assert!(matches!(validity.not_after, Time::UtcTime(_)));
         assert!(matches!(
-            realm_ca.certificate.tbs_certificate.validity.not_before,
+            realm_ca.certificate.tbs_certificate().validity().not_before,
             Time::UtcTime(_)
         ));
     }

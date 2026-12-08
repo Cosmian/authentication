@@ -74,7 +74,10 @@ fn pem_fingerprints(pem: &str) -> BTreeSet<String> {
                 if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&body) {
                     let spki = match label {
                         "CERTIFICATE" => Certificate::from_der(&der).ok().and_then(|cert| {
-                            cert.tbs_certificate.subject_public_key_info.to_der().ok()
+                            cert.tbs_certificate()
+                                .subject_public_key_info()
+                                .to_der()
+                                .ok()
                         }),
                         "PUBLIC KEY" => Some(der),
                         _ => None,
