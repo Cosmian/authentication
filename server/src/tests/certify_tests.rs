@@ -423,7 +423,8 @@ async fn test_certify_uses_session_realm_not_query_realm() -> AuthResult<()> {
 }
 
 /// A realm's CA is the same across server instances (derived, not stored), differs between
-/// realms, rejects the other realm's certificates, and is 404 for an unknown realm.
+/// realms, rejects the other realm's certificates, and is 404 for an unknown realm, including
+/// one that a non-encoded URL would truncate to an existing realm's ID.
 #[actix_web::test]
 async fn test_certify_ca_is_deterministic_and_isolated_per_realm() -> AuthResult<()> {
     let other_realm_id = "certify-ca-realm";
@@ -455,6 +456,14 @@ async fn test_certify_ca_is_deterministic_and_isolated_per_realm() -> AuthResult
             .get_certify_ca("no-such-realm")
             .await
             .expect_err("an unknown realm has no CA");
+        assert_status(&err, "404");
+
+        // The client sends the realm ID as one path segment: `#` must not cut it to an
+        // existing realm's ID.
+        let err = public_client
+            .get_certify_ca(&format!("{other_realm_id}#suffix"))
+            .await
+            .expect_err("the realm ID is not truncated at '#'");
         assert_status(&err, "404");
 
         anchors.push((admin_anchor, other_anchor));

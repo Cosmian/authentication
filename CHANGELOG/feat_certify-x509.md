@@ -5,7 +5,7 @@
 - **Breaking:** the certificate holds only standard X.509 fields: its CN is `sub` (or with `exclude_sub` the key's SHA-256 fingerprint, never a claim), its OU is the session's authentication method so that the same `sub` from two methods gives two distinct subjects, `claims` becomes a list of standard DN or subjectAltName attributes (OU excluded) each filled from the session extra claim of the same name, and claim values (and `sub`) that don't fit their attribute, including malformed emails or URIs and spaces that DN comparison ignores, are rejected with 400.
 - **Breaking:** `verification_key` must be a PEM P-384 `SubjectPublicKeyInfo`, and since no proof of possession is required the certificate asserts `keyUsage digitalSignature` only.
 - **Breaking:** the `[certificate_jwt_params]` config section becomes `[certificate_ca_params]` with a single `master_key` (PKCS#8 P-384), and the Helm value `authVerifier.certificateJwt` becomes `authVerifier.certifyCa`.
-- `AuthClient` gains `certify` and `get_certify_ca`, and `CertifyRequest`, `CertifyResponse` and `CertAttribute` move to the client crate's DTOs.
+- `AuthClient` gains `certify` and `get_certify_ca` (which sends the realm ID as one percent-encoded path segment, as `get_saml_metadata` now does), and `CertifyRequest`, `CertifyResponse` and `CertAttribute` move to the client crate's DTOs.
 
 ## Refactor
 
