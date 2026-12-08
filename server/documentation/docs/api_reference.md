@@ -81,7 +81,8 @@ the realm ID, so it is the same on every call, restart and replica, and nothing 
 A realm deleted and then recreated with the same ID gets the same CA back, which still
 verifies the certificates issued before, until they expire: do not reuse a realm ID. Replacing
 the master key replaces every realm's CA; use one master key per environment. The server
-keeps no revocation list.
+keeps no revocation list. A realm whose ID exceeds 64 characters, the bound of a
+`commonName`, has no CA: both this endpoint and `POST /certify` answer 500 for it.
 
 **Response — `404 Not Found`** — no such realm.
 
@@ -220,12 +221,13 @@ decides what each attribute says.
 | `surname`                | subject DN `SN` (2.5.4.4)                   | 32768      |
 | `pseudonym`              | subject DN `pseudonym` (2.5.4.65)           | 128        |
 | `serialNumber`           | subject DN `serialNumber` (2.5.4.5), PrintableString | 64 |
-| `email`                  | subjectAltName `rfc822Name`, ASCII `local@domain` | 255  |
-| `uri`                    | subjectAltName `uniformResourceIdentifier`, ASCII absolute URI | 255 |
+| `email`                  | subjectAltName `rfc822Name`, RFC 5321 dot-atom mailbox | 255 |
+| `uri`                    | subjectAltName `uniformResourceIdentifier`, absolute URI of RFC 3986 characters | 255 |
 
 A claim value must be a JSON string or number (written as a string), non-empty, without
-control characters, and within the attribute's maximum length in characters (the upper
-bounds of RFC 5280 Appendix A for the DN attributes).
+control characters or leading, trailing or repeated spaces (which DN comparison ignores), and
+within the attribute's maximum length in characters (the upper bounds of RFC 5280
+Appendix A for the DN attributes). The same holds for `sub` when it is the `CN`.
 
 The certificate contains:
 
@@ -234,7 +236,9 @@ The certificate contains:
   `jwt`, `fido2`, `digital-credentials`, `client-certificate` or `saml`): the same `sub`
   authenticated by two methods is two identities, and gets two distinct subjects. `CN` is
   `sub` (64 characters at most). With `exclude_sub`, it is the hex SHA-256 of the certified
-  key's DER `SubjectPublicKeyInfo`: no claim ever fills the `CN`.
+  key's DER `SubjectPublicKeyInfo`: no claim ever fills the `CN`. DN comparison ignores case,
+  so two usernames of a realm differing only in case (possible with SQLite and PostgreSQL)
+  give equivalent subjects: a realm that uses `/certify` must not create such usernames.
 - **Issuer:** the realm's CA (`CN=<realm_id>`).
 - **Validity:** from 5 minutes before now (clock skew) to now plus the realm's
   `certificate_max_age_seconds`, capped at the CA's own expiry.

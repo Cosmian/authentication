@@ -92,6 +92,14 @@ impl CertifyCa {
     /// The CA of `realm_id`, derived on first use. The caller passes the ID of an existing
     /// realm, as stored.
     pub(crate) fn realm_ca(&self, realm_id: &str) -> AuthResult<Arc<RealmCa>> {
+        // The realm ID is the CA's CN.
+        if realm_id.chars().count() > COMMON_NAME_MAX_LEN {
+            return Err(AuthError::Config(format!(
+                "realm '{realm_id}' cannot have a /certify CA: its ID exceeds \
+                 {COMMON_NAME_MAX_LEN} characters, the bound of a commonName"
+            )));
+        }
+
         // The map is only ever changed by a complete insert: a poisoned lock is still sound.
         if let Some(realm_ca) = self
             .realm_cas
@@ -367,41 +375,7 @@ impl LeafIdentity {
                 }
             };
 
-            Self::check_value(name, &value, attribute.max_len())?;
-
-            match Target::from(*attribute) {
-                Target::Dn(SERIAL_NUMBER_OID) => {
-                    PrintableStringRef::new(&value).map_err(|_| {
-                        AuthError::BadRequest(format!(
-                            "claim '{name}' is not a PrintableString, as serialNumber requires"
-                        ))
-                    })?;
-                }
-                Target::Dn(_) => {}
-                Target::Email => {
-                    let is_email = value.is_ascii()
-                        && !value.contains(char::is_whitespace)
-                        && value.split_once('@').is_some_and(|(local, domain)| {
-                            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
-                        });
-
-                    if !is_email {
-                        return Err(AuthError::BadRequest(format!(
-                            "claim '{name}' is not an ASCII email address"
-                        )));
-                    }
-                }
-                Target::Uri => {
-                    if !value.is_ascii()
-                        || value.contains(char::is_whitespace)
-                        || Url::parse(&value).is_err()
-                    {
-                        return Err(AuthError::BadRequest(format!(
-                            "claim '{name}' is not an ASCII absolute URI"
-                        )));
-                    }
-                }
-            }
+            Self::check_claim(*attribute, &value)?;
 
             attributes.insert(*attribute, value);
         }
@@ -440,11 +414,79 @@ impl LeafIdentity {
         })
     }
 
-    /// Rejects an empty value, a control character or a value over `max_len` characters.
+    /// Checks the value of a claim against the syntax of the attribute it fills.
+    fn check_claim(attribute: CertAttribute, value: &str) -> AuthResult<()> {
+        let name = attribute.claim_name();
+
+        // 1. Non-empty, no control character, no insignificant space, within the bound.
+        Self::check_value(name, value, attribute.max_len())?;
+
+        match Target::from(attribute) {
+            // 2. `serialNumber` is a PrintableString.
+            Target::Dn(SERIAL_NUMBER_OID) => {
+                PrintableStringRef::new(value).map_err(|_| {
+                    AuthError::BadRequest(format!(
+                        "claim '{name}' is not a PrintableString, as serialNumber requires"
+                    ))
+                })?;
+            }
+            Target::Dn(_) => {}
+            // 3. An email is an RFC 5321 dot-atom mailbox: `atext` words joined by single
+            // dots, `@`, then a domain of letter-digit-hyphen labels not starting or ending
+            // with a hyphen.
+            Target::Email => {
+                let is_dot_atom = |part: &str, is_char: fn(char) -> bool| {
+                    part.split('.')
+                        .all(|word| !word.is_empty() && word.chars().all(is_char))
+                };
+
+                let is_mailbox = value.split_once('@').is_some_and(|(local, domain)| {
+                    is_dot_atom(local, |c| {
+                        c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c)
+                    }) && is_dot_atom(domain, |c| c.is_ascii_alphanumeric() || c == '-')
+                        && domain
+                            .split('.')
+                            .all(|label| !label.starts_with('-') && !label.ends_with('-'))
+                });
+
+                if !is_mailbox {
+                    return Err(AuthError::BadRequest(format!(
+                        "claim '{name}' is not an ASCII email address"
+                    )));
+                }
+            }
+            // 4. A URI holds only RFC 3986 characters (unreserved, reserved, `%`) and parses
+            // as an absolute URL: the value is written as is, never as parsed.
+            Target::Uri => {
+                let is_uri_char =
+                    |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c);
+
+                if !value.chars().all(is_uri_char) || Url::parse(value).is_err() {
+                    return Err(AuthError::BadRequest(format!(
+                        "claim '{name}' is not an ASCII absolute URI"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Rejects an empty value, a control character, a space that DN comparison ignores
+    /// (leading, trailing or repeated, RFC 4518) or a value over `max_len` characters.
     fn check_value(name: &str, value: &str, max_len: usize) -> AuthResult<()> {
         if value.is_empty() || value.chars().any(char::is_control) {
             return Err(AuthError::BadRequest(format!(
                 "claim '{name}' is empty or holds a control character"
+            )));
+        }
+
+        if value.starts_with(char::is_whitespace)
+            || value.ends_with(char::is_whitespace)
+            || value.contains("  ")
+        {
+            return Err(AuthError::BadRequest(format!(
+                "claim '{name}' has a leading, trailing or repeated space"
             )));
         }
 
@@ -546,6 +588,15 @@ mod tests {
             (CertAttribute::Uri, json!("not a uri")),
             (CertAttribute::Uri, json!(" https://acme.com")),
             (CertAttribute::Uri, json!("https://exämple.com")),
+            (CertAttribute::Uri, json!("https://example.com/a\\b")),
+            (CertAttribute::Uri, json!("https://example.com/<a>")),
+            (CertAttribute::Email, json!("a@b..com")),
+            (CertAttribute::Email, json!("<alice>@example.com")),
+            (CertAttribute::Email, json!(".alice@example.com")),
+            (CertAttribute::Email, json!("alice@-example.com")),
+            (CertAttribute::Title, json!(" Mayor")),
+            (CertAttribute::Title, json!("Mayor ")),
+            (CertAttribute::Title, json!("Deputy  Mayor")),
         ];
         for (attribute, value) in cases {
             let claims = HashMap::from([(attribute.claim_name().to_string(), value.clone())]);
@@ -570,6 +621,20 @@ mod tests {
             &spki,
         );
         assert!(matches!(result, Err(AuthError::BadRequest(_))));
+
+        for sub in [" alice", "alice ", "Alice  Smith"] {
+            let result = LeafIdentity::new(
+                &request(vec![]),
+                sub.into(),
+                AuthScheme::UsernamePassword,
+                &HashMap::new(),
+                &spki,
+            );
+            assert!(
+                matches!(result, Err(AuthError::BadRequest(_))),
+                "sub {sub:?} must be rejected"
+            );
+        }
     }
 
     /// Values at their attribute's upper bound are accepted.
@@ -579,8 +644,14 @@ mod tests {
         let claims = HashMap::from([
             ("title".to_string(), json!("t".repeat(64))),
             ("pseudonym".to_string(), json!("p".repeat(128))),
-            ("email".to_string(), json!("voter@acme.com")),
-            ("uri".to_string(), json!("urn:acme:voter:42")),
+            (
+                "email".to_string(),
+                json!("first.last+tag@mail.acme-corp.com"),
+            ),
+            (
+                "uri".to_string(),
+                json!("https://acme.com/voters/42?x=%20#top"),
+            ),
         ]);
         let request = request(vec![
             CertAttribute::Title,
@@ -597,6 +668,19 @@ mod tests {
         )
         .expect("valid");
         assert_eq!(identity.attributes.len(), 4);
+    }
+
+    /// The realm ID is the CA's CN: an ID over the commonName bound gets no CA.
+    #[test]
+    fn realm_id_over_the_common_name_bound_has_no_ca() {
+        let ca = CertifyCa::from_file(&format!("{DIR}/ec/certify-master.key.pem"))
+            .expect("master key loads");
+
+        assert!(ca.realm_ca(&"r".repeat(64)).is_ok());
+        assert!(matches!(
+            ca.realm_ca(&"r".repeat(65)),
+            Err(AuthError::Config(_))
+        ));
     }
 
     #[test]
