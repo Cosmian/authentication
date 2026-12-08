@@ -4,6 +4,6 @@
 
 ## Docs
 
-- The API reference and OpenAPI document the username alphabet and the new 400, and drop the `/certify` caveat on usernames differing only in case.
+- The API reference and OpenAPI document the username alphabet on create and the new 400, and the `/certify` caveat now covers only usernames created before the rule and the `sub` of the other authentication methods.
 
 No admin UI impact: the credential creation form shows the server's 400 message.

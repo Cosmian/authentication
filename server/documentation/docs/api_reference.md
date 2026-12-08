@@ -239,9 +239,12 @@ The certificate contains:
   `jwt`, `fido2`, `digital-credentials`, `client-certificate` or `saml`): the same `sub`
   authenticated by two methods is two identities, and gets two distinct subjects. `CN` is
   `sub` (64 characters at most). With `exclude_sub`, it is the hex SHA-256 of the certified
-  key's DER `SubjectPublicKeyInfo`: no claim ever fills the `CN`. Usernames are lowercase
-  ASCII, so two of them never give subjects that DN comparison, which ignores case, finds
-  equal.
+  key's DER `SubjectPublicKeyInfo`: no claim ever fills the `CN`. DN comparison ignores
+  case: a username created through [`POST /realms/{realm_id}/userpass`](#post-realmsrealm_iduserpass)
+  is lowercase ASCII, so two of them never give equal subjects, but a username created
+  before that rule, and the `sub` of the other methods (taken as the identity provider
+  gives it), may differ from another only in case. A relying party that tells holders
+  apart by subject must not rely on case.
 - **Issuer:** the realm's CA (`CN=<realm_id>`).
 - **Validity:** from 5 minutes before now (clock skew) to now plus the realm's
   `certificate_max_age_seconds`, capped at the CA's own expiry.

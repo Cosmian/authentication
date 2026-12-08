@@ -393,10 +393,10 @@ components:
           example: my-service
         username:
           type: string
-          pattern: '^[a-z0-9._@+-]+$'
           description: |
-            Lowercase ASCII letters, digits and `._@+-` only, so that two usernames of a realm
-            never differ only in case. Rejected with 400 on create otherwise.
+            On create, lowercase ASCII letters, digits and `._@+-` only (`^[a-z0-9._@+-]+$`),
+            so that two usernames of a realm never differ only in case; rejected with 400
+            otherwise. A credential created before this rule keeps its username.
           example: alice
         password_hash:
           type: string
