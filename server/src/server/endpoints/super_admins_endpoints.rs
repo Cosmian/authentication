@@ -66,6 +66,20 @@ pub async fn create_realm(
         ));
     }
 
+    // A realm ID is a single URL path segment: the database CHECK of existing SQLite tables
+    // validates only its first character.
+    if realm.id.is_empty()
+        || !realm
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(AuthError::BadRequest(format!(
+            "realm ID '{}' must be non-empty and use only ASCII letters, digits, _ and -",
+            realm.id
+        )));
+    }
+
     check_saml_params(&mut realm, &server_params)?;
 
     info!(

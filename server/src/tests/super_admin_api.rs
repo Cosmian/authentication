@@ -14,7 +14,7 @@ use crate::{
     models::ADMIN_REALM,
     tests::{
         helpers::{
-            authenticate_as_admin, create_and_authenticate_realm_admin, create_userpass,
+            authenticate_as_admin, create_and_authenticate_realm_admin, create_userpass, is_http,
             test_admin, test_realm,
         },
         init_test_logging, start_default_test_server,
@@ -183,6 +183,28 @@ async fn test_create_realm() -> AuthResult<()> {
         "create_realm returned expected result: {:?}",
         result.unwrap()
     );
+
+    ctx.stop_server().await
+}
+
+/// A realm ID outside `[a-zA-Z0-9_-]+` is refused with 400 on every backend, since it is
+/// used as a single URL path segment.
+#[actix_web::test]
+async fn test_create_realm_requires_a_valid_id() -> AuthResult<()> {
+    init_test_logging(None);
+    let ctx = start_default_test_server().await?;
+    let client = authenticate_as_admin(&ctx).await?;
+
+    for refused in ["", "a/b", "tenant#production", "a b", "a.b", "é"] {
+        let result = client
+            .create_realm_as_super_admin(&test_realm(refused))
+            .await;
+        assert!(is_http(&result, 400), "'{refused}': {result:?}");
+    }
+
+    client
+        .create_realm_as_super_admin(&test_realm("Tenant_2-prod"))
+        .await?;
 
     ctx.stop_server().await
 }

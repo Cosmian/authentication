@@ -748,7 +748,8 @@ Realm CRUD endpoints live under `/admins/realms`. Creating, updating, and deleti
 
 ### `POST /admins/realms`
 
-Create a new realm. Super admin only.
+Create a new realm. Super admin only. The realm ID must be non-empty and use only ASCII
+letters, digits, `_` and `-`.
 
 #### Request body
 
@@ -766,6 +767,8 @@ Create a new realm. Super admin only.
 ```
 
 **Response — `201 Created`** — created `Realm` object.
+
+**Response — `400 Bad Request`** — invalid realm ID.
 
 **Response — `409 Conflict`** — realm ID already exists.
 
