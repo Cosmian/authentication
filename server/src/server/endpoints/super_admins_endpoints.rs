@@ -66,8 +66,7 @@ pub async fn create_realm(
         ));
     }
 
-    // A realm ID is a single URL path segment: the database CHECK of existing SQLite tables
-    // validates only its first character.
+    // A realm ID is a single URL path segment.
     if realm.id.is_empty()
         || !realm
             .id

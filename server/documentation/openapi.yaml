@@ -274,10 +274,9 @@ components:
       properties:
         id:
           type: string
-          pattern: '^[a-zA-Z0-9_-]+$'
           description: |
-            ASCII letters, digits, `_` and `-` only, since the ID is a URL path segment.
-            Rejected with 400 on create otherwise.
+            On create, ASCII letters, digits, `_` and `-` only (`^[a-zA-Z0-9_-]+$`), since the
+            ID is a URL path segment; rejected with 400 otherwise.
           example: my-service
         auth_params:
           $ref: '#/components/schemas/RealmAuthParams'
