@@ -67,6 +67,24 @@ class ReleaseVersionTest(unittest.TestCase):
                 self.assertNotEqual(self.verify().returncode, 0)
                 path.write_text(original)
 
+    def test_rejects_a_single_stale_entry_in_a_multi_entry_file(self):
+        stale = (
+            ('Cargo.lock', 'name = "auth_client"\nversion = "1.2.3"'),
+            ('Cargo.lock', 'name = "auth_verifier"\nversion = "1.2.3"'),
+            ('charts/cosmian-auth-verifier/Chart.yaml', 'version: 1.2.3\nappVersion'),
+            ('charts/cosmian-auth-verifier/Chart.yaml', 'appVersion: 1.2.3'),
+            ('charts/cosmian-auth-verifier/Chart.yaml', 'auth-verifier:1.2.3'),
+            ('charts/cosmian-auth-verifier/Chart.yaml', 'auth-verifier-saml:1.2.3'),
+        )
+        for name, fragment in stale:
+            with self.subTest(file=name, fragment=fragment):
+                path = self.root / name
+                original = path.read_text()
+                self.assertIn(fragment, original)
+                path.write_text(original.replace(fragment, fragment.replace('1.2.3', '1.2.2')))
+                self.assertNotEqual(self.verify().returncode, 0)
+                path.write_text(original)
+
     def test_rejects_unconsolidated_changelog(self):
         (self.root / 'CHANGELOG/feature.md').write_text('pending')
         self.assertNotEqual(self.verify().returncode, 0)
