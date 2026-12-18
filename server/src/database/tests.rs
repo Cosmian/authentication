@@ -481,6 +481,28 @@ async fn test_realm_crud() {
     }
 }
 
+/// Every backend's CHECK constraint refuses a realm ID with a character outside
+/// `[a-zA-Z0-9_-]` anywhere in it, not only in first position.
+#[tokio::test]
+async fn test_realm_id_check_covers_every_character() {
+    for (name, db) in get_all_test_databases().await {
+        for refused in ["", "a/b", "tenant#production", "a b", "a.b", "a%2Fb", "é"] {
+            let realm = Realm {
+                id: refused.to_string(),
+                auth_params: RealmAuthParams::default(),
+                session_max_age_seconds: 3600,
+                session_max_stale_age_seconds: 3600,
+                certificate_max_age_seconds: 365 * 24 * 3600,
+            };
+            let result = db.create_realm(&realm).await;
+            assert!(
+                matches!(result, Err(AuthDbError::Sql(_))),
+                "{name}: realm ID '{refused}' was not refused: {result:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_realm_deletion_cascades_userpass() {
     for (name, db) in get_all_test_databases().await {

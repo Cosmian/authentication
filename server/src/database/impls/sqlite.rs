@@ -83,7 +83,7 @@ impl Database for SqliteDatabase {
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS realm (
-                id TEXT PRIMARY KEY CHECK (id GLOB '[a-zA-Z0-9_-]*'),
+                id TEXT PRIMARY KEY CHECK (id <> '' AND id NOT GLOB '*[^a-zA-Z0-9_-]*'),
                 auth_params TEXT NOT NULL,
                 cookie_max_age_seconds INTEGER NOT NULL,
                 max_stale_age_seconds INTEGER NOT NULL,
