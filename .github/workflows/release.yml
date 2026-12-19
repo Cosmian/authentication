@@ -5,7 +5,8 @@ name: Release (Git-flow)
 # merges it into develop and lets the tag workflows publish (GitHub release
 # assets, Docker images, crates).
 # Before the first dispatch, consolidate CHANGELOG/*.md into the '## [X.Y.Z]' entry
-# of CHANGELOG.md and delete the fragments (see "Releasing" in AGENTS.md).
+# of CHANGELOG.md, move the fragments to CHANGELOG/X.Y.Z/ and link them from that
+# entry (see "Releasing" in AGENTS.md).
 # PAT_TOKEN (Cosmian organization secret) must trigger workflows and be allowed to
 # update protected refs.
 # Candidate validation (pr.yml on release/**) builds the Nix packages on the
