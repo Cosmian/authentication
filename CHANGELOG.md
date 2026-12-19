@@ -61,6 +61,14 @@ All notable changes to this project will be documented in this file.
 - **Security:** bump `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), fixing the `cargo deny` advisories failure on CI
 - **Packaging:** renew the admin-ui pnpm Nix hashes (linux-x86_64, linux-aarch64, darwin) after the `cross-spawn` / `minimatch` Dependabot bump (#146)
 
+### Branch changelogs
+
+- [feat/certify-x509](CHANGELOG/0.6.0/feat_certify-x509.md)
+- [feat/shared-release-workflow](CHANGELOG/0.6.0/feat_shared-release-workflow.md)
+- [fix/case-insensitive-usernames](CHANGELOG/0.6.0/fix_case-insensitive-usernames.md)
+- [fix/deps-bump-157](CHANGELOG/0.6.0/fix_deps-bump-157.md)
+- [fix/sqlite-realm-id-check](CHANGELOG/0.6.0/fix_sqlite-realm-id-check.md)
+
 ## [0.5.0] - 2026-10-26
 
 Replaces the 0.5.0 tag of 2026-10-20, withdrawn because it was cut before the version bump: its packages and images reported version 0.4.0.

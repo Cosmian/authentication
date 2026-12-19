@@ -352,9 +352,11 @@ bash .github/scripts/nix.sh [--link static|dynamic] [--variant default|saml] COM
 ### Releasing
 
 1. On `develop` (through a PR), fold `CHANGELOG/*.md` into the `## [X.Y.Z] - YYYY-MM-DD`
-   entry of `CHANGELOG.md` and delete those files (manual). If `CHANGELOG.md` already
+   entry of `CHANGELOG.md`, move those files to `CHANGELOG/X.Y.Z/` and link each of them
+   from that entry (manual). If `CHANGELOG.md` already
    holds the `## [X.Y.Z]` heading, complete that entry instead of adding one. The workflow fails while
-   `CHANGELOG/*.md` fragments remain or the top changelog heading differs from `X.Y.Z`.
+   `CHANGELOG/*.md` fragments remain at the top of `CHANGELOG/` or the top changelog
+   heading differs from `X.Y.Z`.
 2. Run the **Release (Git-flow)** workflow (`release.yml`, `workflow_dispatch`) with
    `old-version` (current `Cargo.toml` version) and `version` (`X.Y.Z`). It creates
    `release/X.Y.Z` from `develop`, bumps the versioned files with
