@@ -353,8 +353,7 @@ bash .github/scripts/nix.sh [--link static|dynamic] [--variant default|saml] COM
 
 1. On `develop` (through a PR), fold `CHANGELOG/*.md` into the `## [X.Y.Z] - YYYY-MM-DD`
    entry of `CHANGELOG.md` and delete those files (manual). If `CHANGELOG.md` already
-   holds the `## [X.Y.Z]` heading (the case of `0.6.0` today, while `Cargo.toml` is
-   `0.5.0`), complete that entry instead of adding one. The workflow fails while
+   holds the `## [X.Y.Z]` heading, complete that entry instead of adding one. The workflow fails while
    `CHANGELOG/*.md` fragments remain or the top changelog heading differs from `X.Y.Z`.
 2. Run the **Release (Git-flow)** workflow (`release.yml`, `workflow_dispatch`) with
    `old-version` (current `Cargo.toml` version) and `version` (`X.Y.Z`). It creates
