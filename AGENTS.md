@@ -347,20 +347,30 @@ bash .github/scripts/nix.sh [--link static|dynamic] [--variant default|saml] COM
 | `main_base.yml`           | clippy, cargo-deny, cargo-test, packaging            |
 | `packaging.yml`           | Multi-platform packaging (Linux/ARM/macOS) + Docker  |
 | `packaging-tests.yml`     | Install packages in Docker containers and verify     |
+| `release.yml`             | Manual Git-flow release (shared `reusable_workflows` release workflow) |
 
 ### Releasing
 
-1. On `release/X.Y.Z` from `develop`, fold `CHANGELOG/*.md` into a new
-   `## [X.Y.Z] - YYYY-MM-DD` entry of `CHANGELOG.md` and delete those files (manual).
-2. Run `bash .github/scripts/release/release.sh <old> <new>`: it bumps every versioned
-   file and `Cargo.lock`, and warns about leftovers or a missing changelog entry.
-3. Commit `build: release X.Y.Z` and merge the branch into `develop` through a PR
-   (packaging CI runs on it).
-4. Bring `main` up to `develop` (PR `develop` → `main`), then tag `X.Y.Z` on `main`.
-   The tag build publishes the GitHub release assets, the Docker images and the crates.
-   If `main` received commits of its own, merge `main` back into `develop`.
+1. On `develop` (through a PR), fold `CHANGELOG/*.md` into the `## [X.Y.Z] - YYYY-MM-DD`
+   entry of `CHANGELOG.md` and delete those files (manual). If `CHANGELOG.md` already
+   holds the `## [X.Y.Z]` heading (the case of `0.6.0` today, while `Cargo.toml` is
+   `0.5.0`), complete that entry instead of adding one. The workflow fails while
+   `CHANGELOG/*.md` fragments remain or the top changelog heading differs from `X.Y.Z`.
+2. Run the **Release (Git-flow)** workflow (`release.yml`, `workflow_dispatch`) with
+   `old-version` (current `Cargo.toml` version) and `version` (`X.Y.Z`). It creates
+   `release/X.Y.Z` from `develop`, bumps the versioned files with
+   `.github/scripts/release/prepare.sh` (`release.sh`), runs `verify.sh` (version checks and
+   tests), waits for `pr.yml` on the release branch, merges the exact release tree into `main`,
+   tags `X.Y.Z`, merges the release into `develop` and deletes the branch. It uses the
+   `PAT_TOKEN` organization secret.
+3. The tag build publishes the GitHub release assets, the Docker images and the crates.
+4. If a run fails, push a fix to `release/X.Y.Z` when its CI failed, then rerun the workflow
+   with the same inputs: finished steps are skipped. Nothing is force-pushed.
 
-Never tag before the version bump: the tag build packages whatever `Cargo.toml` says.
+`bash .github/scripts/release/release.sh <old> <new>` (`mise run release:bump`) runs the
+version bump alone, for local checks. The release scripts are tested by
+`python3 -m unittest discover -s tests -p release_test.py` (CI job `release-tests`,
+pre-commit hook `release-tests`).
 
 ### Database test environment
 
