@@ -49,4 +49,4 @@ cargo test -p auth_client
 
 Releases are made with the **Release (Git-flow)** workflow (`.github/workflows/release.yml`, manual dispatch with `old-version` and `version`), which uses the `PAT_TOKEN` organization secret.
 
-Before the first dispatch, consolidate the changelog on `develop`: fold `CHANGELOG/*.md` into the `## [X.Y.Z]` entry of `CHANGELOG.md` and delete the fragments. `develop` already holds a `## [0.6.0]` entry while `Cargo.toml` is at `0.5.0`, so the `0.6.0` release requires completing that entry and removing the fragments first; the workflow refuses to run otherwise. See "Releasing" in `AGENTS.md` for the full procedure.
+Before the first dispatch, consolidate the changelog on `develop`: fold `CHANGELOG/*.md` into the `## [X.Y.Z]` entry of `CHANGELOG.md`, move the fragments to `CHANGELOG/X.Y.Z/` and link them from that entry. The workflow refuses to run while fragments remain directly in `CHANGELOG/` or the top `CHANGELOG.md` heading is not `X.Y.Z`; it does not check the links. See "Releasing" in `AGENTS.md` for the full procedure.
