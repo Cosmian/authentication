@@ -14,6 +14,8 @@ pub use auth_client::{auth_bail, auth_ensure, auth_error};
 pub mod error;
 pub use error::{ServerError, ServerResult};
 
+mod certify;
+
 mod database;
 
 mod middleware;
@@ -47,8 +49,8 @@ pub mod client {
 pub mod models {
     pub use auth_client::{
         ADMIN_REALM, Admin, AuthPrivateClaims, AuthScheme, AuthenticatedClientScheme,
-        AuthenticationNextStep, AuthenticationResult, AuthorizationClaims, CertificateClaims,
-        ClientClaims, LoginRequest, PasswordInput, Realm, RegisteredClaims, SessionData, UserPass,
+        AuthenticationNextStep, AuthenticationResult, AuthorizationClaims, ClientClaims,
+        LoginRequest, PasswordInput, Realm, RegisteredClaims, SessionData, UserPass,
         reject_reserved_claim_names, validate_extra_claims_size,
     };
 }

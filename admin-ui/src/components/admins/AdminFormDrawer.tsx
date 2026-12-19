@@ -8,18 +8,61 @@ import { createAdminsApi } from "../../services/adminsApi";
 import { createCredentialsApi } from "../../services/credentialsApi";
 import { TotpManagementModal } from "./TotpManagementModal";
 
+/**
+ * Create `admin` and, with a password, its login in realm `_`. A super admin creates the login first:
+ * the admin claims its realm, after which only that realm's admins may manage the login. A realm
+ * admin creates the admin first: a login no admin uses yet is the super admin's.
+ */
+async function createAdminWithLogin(
+    serverUrl: string,
+    admin: Admin,
+    password: string | undefined,
+    changePassword: boolean,
+    superAdmin: boolean,
+): Promise<void> {
+    const adminsApi = createAdminsApi(serverUrl);
+    if (!password) {
+        await adminsApi.create(admin);
+        return;
+    }
+    const credentialsApi = createCredentialsApi(serverUrl);
+    const login = {
+        realm: SUPER_ADMIN_REALM_ID,
+        username: admin.id,
+        password_hash: "",
+        password_input: { plaintext: password },
+        change_password: changePassword,
+        roles: [],
+    };
+    if (!superAdmin) {
+        await adminsApi.create(admin);
+        await credentialsApi.create(SUPER_ADMIN_REALM_ID, login);
+        return;
+    }
+    await credentialsApi.create(SUPER_ADMIN_REALM_ID, login);
+    try {
+        await adminsApi.create({ ...admin, userpass: admin.id });
+    } catch (err) {
+        // Do not leave a login without its admin behind.
+        await credentialsApi.delete(SUPER_ADMIN_REALM_ID, admin.id).catch(() => message.error(`Could not remove the login "${admin.id}"`));
+        throw err;
+    }
+}
+
 interface AdminFormDrawerProps {
     open: boolean;
     admin: Admin | null;
     onClose: () => void;
     onSuccess: () => void;
     onTotpSetup?: (adminId: string) => void;
+    /** Realm preselected when creating an admin. */
+    defaultRealm?: string;
 }
 
-export const AdminFormDrawer: React.FC<AdminFormDrawerProps> = ({ open, admin, onClose, onSuccess, onTotpSetup }) => {
+export const AdminFormDrawer: React.FC<AdminFormDrawerProps> = ({ open, admin, onClose, onSuccess, onTotpSetup, defaultRealm }) => {
     const [form] = Form.useForm();
     const { serverUrl } = useAuth();
-    const { realms } = useRealm();
+    const { realms, canManageRealm, isSuperAdmin } = useRealm();
     const [loading, setLoading] = useState(false);
     const [canSubmit, setCanSubmit] = useState(false);
     const [submitError, setSubmitError] = useState<string | null>(null);
@@ -56,10 +99,11 @@ export const AdminFormDrawer: React.FC<AdminFormDrawerProps> = ({ open, admin, o
     // Fields silently preserved on PUT
     const [preservedFields, setPreservedFields] = useState<Partial<Admin>>({});
 
-    const realmOptions = realms.map((r) => ({
-        label: r.id === SUPER_ADMIN_REALM_ID ? "_ (Super-Admin)" : r.id,
-        value: r.id,
-    }));
+    // A realm that has its own admins refuses new ones from a super admin, so it cannot be picked.
+    const realmOptions = realms.map((r) => {
+        const label = r.id === SUPER_ADMIN_REALM_ID ? "_ (Super-Admin)" : r.id;
+        return canManageRealm(r.id) ? { label, value: r.id } : { label: `${label} (has its own admins)`, value: r.id, disabled: true };
+    });
 
     useEffect(() => {
         if (open && admin) {
@@ -75,17 +119,15 @@ export const AdminFormDrawer: React.FC<AdminFormDrawerProps> = ({ open, admin, o
                 fido2: admin.fido2,
                 digital_credentials: admin.digital_credentials,
                 client_certificate: admin.client_certificate,
-                totp_enabled: admin.totp_enabled,
-                totp_secret: admin.totp_secret,
-                totp_auth_url: admin.totp_auth_url,
             });
         } else if (open) {
             originalAdminRef.current = null;
             setSubmitError(null);
             form.resetFields();
+            if (defaultRealm) form.setFieldsValue({ realms: [defaultRealm] });
             setPreservedFields({});
         }
-    }, [open, admin, form]);
+    }, [open, admin, form, defaultRealm]);
 
     const handleSubmit = async () => {
         try {
@@ -102,9 +144,6 @@ export const AdminFormDrawer: React.FC<AdminFormDrawerProps> = ({ open, admin, o
                 fido2: preservedFields.fido2 ?? null,
                 digital_credentials: preservedFields.digital_credentials ?? null,
                 client_certificate: preservedFields.client_certificate ?? null,
-                totp_enabled: preservedFields.totp_enabled ?? null,
-                totp_secret: preservedFields.totp_secret ?? null,
-                totp_auth_url: preservedFields.totp_auth_url ?? null,
             };
 
             if (isEdit) {
@@ -139,22 +178,14 @@ export const AdminFormDrawer: React.FC<AdminFormDrawerProps> = ({ open, admin, o
                     message.success(`Password updated for admin "${adminId}"`);
                 }
             } else {
-                await adminsApi.create(payload);
+                await createAdminWithLogin(
+                    serverUrl,
+                    payload,
+                    values.password as string | undefined,
+                    (values.change_password as boolean | undefined) ?? false,
+                    isSuperAdmin,
+                );
                 message.success(`Admin "${adminId}" created`);
-
-                // Create userpass credential if a password was provided
-                if (values.password) {
-                    const credentialsApi = createCredentialsApi(serverUrl);
-                    await credentialsApi.create(SUPER_ADMIN_REALM_ID, {
-                        realm: SUPER_ADMIN_REALM_ID,
-                        username: adminId,
-                        password_hash: "",
-                        password_input: { plaintext: values.password as string },
-                        change_password: (values.change_password as boolean | undefined) ?? false,
-                        roles: [],
-                    });
-                    message.success(`Credential created for admin "${adminId}"`);
-                }
             }
             onSuccess();
 

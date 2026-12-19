@@ -32,8 +32,9 @@ use crate::{
     AuthError, AuthResult, AuthenticationNextStep, IdpParams, JwtParams, LoginRequest, Realm,
     RealmAuthParams,
     client::AuthClientScheme,
-    database::{APP_REALM_ADMIN_INITIAL_PASSWORD, APP_REALM_ADMIN_USERNAME},
+    database::APP_REALM_ADMIN_USERNAME,
     models::ADMIN_REALM,
+    tests::TEST_BOOTSTRAP_ADMIN_PASSWORD,
     tests::{IdP, RsaIdp, start_default_test_server},
 };
 use cosmian_logger::info;
@@ -55,7 +56,7 @@ const TEST_JWT_AUDIENCE: &str = "test-audience";
 async fn setup_jwt_realm(ctx: &crate::tests::TestsContext) -> AuthResult<()> {
     let admin_client = ctx.get_test_client(AuthClientScheme::UsernamePassword {
         username: APP_REALM_ADMIN_USERNAME.to_string(),
-        password: APP_REALM_ADMIN_INITIAL_PASSWORD.to_string(),
+        password: TEST_BOOTSTRAP_ADMIN_PASSWORD.to_string(),
     });
     admin_client.login(ADMIN_REALM, None).await?;
 
@@ -347,7 +348,10 @@ async fn test_jwt_auth_without_bearer_prefix() -> Result<(), AuthError> {
     let response = base_client
         .post_raw_with_header(
             &format!("/login?realm={TEST_JWT_REALM}"),
-            &LoginRequest { totp_code: None },
+            &LoginRequest {
+                totp_code: None,
+                new_password: None,
+            },
             "Authorization",
             &token, // raw token, no "Bearer " prefix
         )

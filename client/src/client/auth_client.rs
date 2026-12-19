@@ -13,13 +13,13 @@ use crate::{
     dto::{
         AppAuthResponse, AppRoleDestroySecretIdRequest, AppRoleListRolesResponse,
         AppRoleRoleConfigResponse, AppRoleRoleIdResponse, AppRoleRoleRequest,
-        AppRoleSecretIdRequest, AppRoleSecretIdResponse, AppTokenLookupResponse,
-        DeleteSessionsRequest, GetSessionRequest, GetSessionsForClientsRequest,
+        AppRoleSecretIdRequest, AppRoleSecretIdResponse, AppTokenLookupResponse, CertifyRequest,
+        CertifyResponse, DeleteSessionsRequest, GetSessionRequest, GetSessionsForClientsRequest,
         GetSessionsForClientsResponse, K8sListRolesResponse, K8sLoginRequest,
-        K8sRoleConfigResponse, K8sRoleRequest, SessionsAction, TotpGenerateRequest,
-        TotpGenerateResponse, TotpVerifyRequest, Version,
+        K8sRoleConfigResponse, K8sRoleRequest, SessionInfo, SessionsAction, TotpGenerateRequest,
+        TotpGenerateResponse, TotpVerifyRequest, VaultUserpassLoginRequest, Version,
     },
-    models::{Admin, ClientClaims, LoginRequest, Realm, SessionData, UserPass},
+    models::{Admin, ClientClaims, LoginRequest, Realm, UserPass},
 };
 use base64::Engine;
 use cookie_store::{Cookie, CookieDomain};
@@ -341,10 +341,44 @@ impl AuthClient {
         realm: &str,
         totp_code: Option<String>,
     ) -> AuthResult<(AuthenticationResult, Option<Cookie<'_>>)> {
+        self.login_request(
+            realm,
+            LoginRequest {
+                totp_code,
+                new_password: None,
+            },
+        )
+        .await
+    }
+
+    /// Same as [`Self::login`], for an account whose password must be changed: the server
+    /// answered `ChangePassword` to the plain login. The password is replaced by
+    /// `new_password` and the session is opened.
+    pub async fn login_with_new_password(
+        &self,
+        realm: &str,
+        totp_code: Option<String>,
+        new_password: String,
+    ) -> AuthResult<(AuthenticationResult, Option<Cookie<'_>>)> {
+        self.login_request(
+            realm,
+            LoginRequest {
+                totp_code,
+                new_password: Some(new_password),
+            },
+        )
+        .await
+    }
+
+    async fn login_request(
+        &self,
+        realm: &str,
+        request: LoginRequest,
+    ) -> AuthResult<(AuthenticationResult, Option<Cookie<'_>>)> {
         let user = self
             .post::<LoginRequest, AuthenticationResult>(
                 &format!("/login?realm={}", realm),
-                &LoginRequest { totp_code },
+                &request,
             )
             .await?;
         let cookie = self.get_cookie(&self.base_url)?;
@@ -365,10 +399,37 @@ impl AuthClient {
     /// Fetch this server's SAML SP metadata XML for `realm_id` (`GET /saml/{realm_id}/metadata`),
     /// to import into the realm's IdP. The login and ACS endpoints are browser-only.
     pub async fn get_saml_metadata(&self, realm_id: &str) -> AuthResult<String> {
-        let url = format!("{}/saml/{}/metadata", self.base_url, realm_id);
+        self.get_text(&["saml", realm_id, "metadata"]).await
+    }
+
+    /// Certify a P-384 verification key under the current session (`POST /certify`): returns
+    /// an X.509 certificate issued by the session realm's CA, and that CA.
+    pub async fn certify(&self, request: &CertifyRequest) -> AuthResult<CertifyResponse> {
+        self.post("/certify", request).await
+    }
+
+    /// Fetch the `/certify` CA certificate of `realm_id` (`GET /.well-known/certify-ca/{realm_id}`),
+    /// PEM: the realm's trust anchor.
+    pub async fn get_certify_ca(&self, realm_id: &str) -> AuthResult<String> {
+        self.get_text(&[".well-known", "certify-ca", realm_id])
+            .await
+    }
+
+    /// GET the path made of `segments` under the base URL, each segment percent-encoded so
+    /// that a value such as a realm ID stays one segment, and return the response body as
+    /// text, failing on a non-2xx status.
+    async fn get_text(&self, segments: &[&str]) -> AuthResult<String> {
+        let mut url = Url::parse(&self.base_url)
+            .map_err(|e| AuthError::Generic(format!("invalid base URL: {e}")))?;
+
+        url.path_segments_mut()
+            .map_err(|()| AuthError::Generic(format!("base URL {} has no path", self.base_url)))?
+            .pop_if_empty()
+            .extend(segments);
+
         let response = self
             .client
-            .get(&url)
+            .get(url)
             .send()
             .await
             .map_err(|e| AuthError::Generic(format!("GET request failed: {e}")))?;
@@ -429,10 +490,11 @@ impl AuthClient {
 // Sessions Management API
 impl AuthClient {
     /// Get session information by session ID.
-    /// Returns `None` if the session does not exist or has expired.
-    pub async fn get_session(&self, session_id: &str) -> AuthResult<Option<SessionData>> {
+    /// Returns `None` if the session does not exist, has expired, or is not one the caller may
+    /// manage: its own, or one of a realm it administers.
+    pub async fn get_session(&self, session_id: &str) -> AuthResult<Option<SessionInfo>> {
         let path = format!("/sessions/{}", session_id);
-        self.get::<Option<SessionData>>(&path).await
+        self.get::<Option<SessionInfo>>(&path).await
     }
 
     /// Get session information by session ID, and optionally apply a session action.
@@ -441,14 +503,14 @@ impl AuthClient {
         session_id: &str,
         authenticated_clients: Vec<AuthenticatedClientScheme>,
         sessions_action: SessionsAction,
-    ) -> AuthResult<Option<SessionData>> {
+    ) -> AuthResult<Option<SessionInfo>> {
         let path = format!("/sessions/{}", session_id);
         let payload = GetSessionRequest {
             authenticated_clients,
             sessions_action: Some(sessions_action),
         };
         match self
-            .post::<GetSessionRequest, Option<SessionData>>(&path, &payload)
+            .post::<GetSessionRequest, Option<SessionInfo>>(&path, &payload)
             .await
         {
             Ok(data) => Ok(data),
@@ -617,7 +679,7 @@ impl AuthClient {
         Ok(())
     }
 
-    /// List all admins.
+    /// List admins: all of them for a super admin, only the admins it owns for a realm admin.
     pub async fn list_admins_as_super_admin(&self) -> AuthResult<Vec<Admin>> {
         self.get("/admins").await
     }
@@ -888,10 +950,28 @@ impl AuthClient {
     ) -> AuthResult<AppAuthResponse> {
         use crate::dto::AppRoleLoginRequest;
         self.post(
-            "/auth/approle/login",
+            "/v1/auth/approle/login",
             &AppRoleLoginRequest {
                 role_id: role_id.to_string(),
                 secret_id: secret_id.map(str::to_string),
+            },
+        )
+        .await
+    }
+
+    /// Login a userpass account of the server's `vault_userpass_realm` and receive an app token
+    /// (`POST /v1/auth/userpass/login/{username}`, as `bao login -method=userpass` does).
+    ///
+    /// No authentication required.
+    pub async fn vault_userpass_login(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> AuthResult<AppAuthResponse> {
+        self.post(
+            &format!("/v1/auth/userpass/login/{username}"),
+            &VaultUserpassLoginRequest {
+                password: password.to_string(),
             },
         )
         .await
@@ -949,7 +1029,7 @@ impl AuthClient {
     /// No authentication required.
     pub async fn k8s_login(&self, role: &str, jwt: &str) -> AuthResult<AppAuthResponse> {
         self.post(
-            "/auth/kubernetes/login",
+            "/v1/auth/kubernetes/login",
             &K8sLoginRequest {
                 role: role.to_string(),
                 jwt: jwt.to_string(),
@@ -965,10 +1045,10 @@ impl AuthClient {
 pub const APP_TOKEN_HEADER: &str = "X-Vault-Token";
 
 impl AuthClient {
-    /// Return metadata for an app token (`GET /auth/token/lookup-self`).
+    /// Return metadata for an app token (`GET /v1/auth/token/lookup-self`).
     pub async fn token_lookup_self(&self, token: &str) -> AuthResult<AppTokenLookupResponse> {
         let response = self
-            .get_raw_with_header("/auth/token/lookup-self", APP_TOKEN_HEADER, token)
+            .get_raw_with_header("/v1/auth/token/lookup-self", APP_TOKEN_HEADER, token)
             .await
             .map_err(|e| AuthError::Generic(format!("lookup-self GET failed: {e}")))?;
         let status = response.status();
@@ -984,11 +1064,11 @@ impl AuthClient {
             .map_err(|e| AuthError::Generic(format!("failed to parse lookup-self response: {e}")))
     }
 
-    /// Renew an app token (`POST /auth/token/renew-self`).
+    /// Renew an app token (`POST /v1/auth/token/renew-self`).
     pub async fn token_renew_self(&self, token: &str) -> AuthResult<AppAuthResponse> {
         let response = self
             .post_raw_with_header(
-                "/auth/token/renew-self",
+                "/v1/auth/token/renew-self",
                 &serde_json::json!({}),
                 APP_TOKEN_HEADER,
                 token,
@@ -1008,11 +1088,11 @@ impl AuthClient {
             .map_err(|e| AuthError::Generic(format!("failed to parse renew-self response: {e}")))
     }
 
-    /// Revoke an app token (`POST /auth/token/revoke-self`).
+    /// Revoke an app token (`POST /v1/auth/token/revoke-self`).
     ///
     /// Returns `Ok(())` on success (`204 No Content`).
     pub async fn token_revoke_self(&self, token: &str) -> AuthResult<()> {
-        let url = format!("{}/auth/token/revoke-self", self.base_url);
+        let url = format!("{}/v1/auth/token/revoke-self", self.base_url);
         let response = self
             .client
             .post(&url)
@@ -1027,7 +1107,7 @@ impl AuthClient {
     ///
     /// Useful in tests to assert that an expired or revoked token returns `403`.
     pub async fn token_lookup_self_status(&self, token: &str) -> AuthResult<u16> {
-        let url = format!("{}/auth/token/lookup-self", self.base_url);
+        let url = format!("{}/v1/auth/token/lookup-self", self.base_url);
         let response = self
             .client
             .get(&url)

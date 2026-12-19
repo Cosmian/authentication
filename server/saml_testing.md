@@ -89,7 +89,7 @@ Notes:
 - Always use **`127.0.0.1`**, not `localhost`: the test certificate is issued for that address.
 - In your browser, open <https://127.0.0.1:8443/admin-ui/> once and accept the certificate
   warning.
-- Admin UI login: `admin` / `change_me`.
+- Admin UI login: `admin` / `dev-admin-password` (the `[bootstrap_admin]` password of the dev config).
 
 ## 4. Start the identity provider (terminal 2)
 
@@ -164,7 +164,7 @@ Open <https://127.0.0.1:9443/> in your browser once and accept its certificate w
 
 ## 5. Create a SAML realm in the admin UI
 
-1. Sign in at <https://127.0.0.1:8443/admin-ui/> as `admin` / `change_me`.
+1. Sign in at <https://127.0.0.1:8443/admin-ui/> as `admin` / `dev-admin-password`.
 2. **Realms → Create Realm**, Realm ID **`sso-demo`** (it must be exactly this: the IdP was set
    up for it). Two different realms are involved: `sso-demo` is the realm on **your server**,
    `demo` is the realm inside **Keycloak** (the IdP).

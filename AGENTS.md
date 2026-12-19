@@ -173,6 +173,7 @@ server/src/server/endpoints/   ←→   client/src/   ←→   server/documentat
 | **Client DTOs** (`client/src/dto/`, `client/src/models/`) | Struct field names and types that are serialized/deserialized over the wire |
 | **Client methods** (`client/src/client/auth_client.rs`) | URL format strings, HTTP methods, request/response types |
 | **OpenAPI schema** (`server/documentation/openapi.yaml`) | Paths, parameter names, schema component field names, security requirements, examples |
+| **Admin UI** (`admin-ui/src/services/`, `admin-ui/src/types/api.ts`, `admin-ui/src/pages/`, `admin-ui/src/contexts/RealmContext.tsx`) | API calls, types and permission checks that depend on the changed route, field or rule (see rule 5) |
 
 ### Rules for agents
 
@@ -197,6 +198,16 @@ server/src/server/endpoints/   ←→   client/src/   ←→   server/documentat
    - Add the client method in `auth_client.rs`.
    - Add the full path entry (summary, operationId, parameters, requestBody,
      responses, security, example) in `openapi.yaml`.
+
+5. **Authorization change** (who may call an endpoint, or what a list endpoint
+   returns: `is_super_admin()`, `can_manage_realm`, `can_manage_admin_realms`,
+   `realm_manageable_given_claims`, list filters):
+   - List the admin UI pages, permission checks (`isSuperAdmin`, `isSuperAdminMode`,
+     `canManageRealm`) and API calls that depend on the changed rule.
+   - Say in the PR description and the branch changelog either `Admin UI impact:`
+     followed by what breaks in the UI, or `No admin UI impact`. Never leave it unstated.
+   - Updating the UI in the same change is welcome but not required. When it is not
+     done, offer to open a follow-up issue instead of changing the UI unasked.
 
 ### Schema field naming conventions
 
@@ -295,14 +306,15 @@ nix-build -A auth-verifier-static 2>&1 | grep "got:"
 ```
 
 When `admin-ui/pnpm-lock.yaml` changes (including Dependabot PRs), the three
-`admin-ui.pnpm.*` hashes become stale. They are always identical (`fetchDeps`
-fetches every platform's packages), so regenerate once and write the value to
-all three files, without a trailing newline:
+`admin-ui.pnpm.*` hashes become stale. They are usually equal, but do not assume it: take each
+value from a build on that platform (`nix-build` locally on macOS for `darwin`, the `got:` line
+of the failed `Packaging` job for `linux-x86_64` and `linux-aarch64`). Write it without a
+trailing newline:
 
 ```bash
-printf 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' > nix/expected-hashes/admin-ui.pnpm.linux-x86_64.sha256
+printf 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' > nix/expected-hashes/admin-ui.pnpm.darwin.sha256
 nix-build -A admin-ui --no-out-link 2>&1 | grep "got:"
-for p in linux-x86_64 linux-aarch64 darwin; do printf '<got hash>' > nix/expected-hashes/admin-ui.pnpm.$p.sha256; done
+printf '<got hash>' > nix/expected-hashes/admin-ui.pnpm.darwin.sha256   # same for linux-x86_64 / linux-aarch64
 ```
 
 ---
@@ -335,20 +347,31 @@ bash .github/scripts/nix.sh [--link static|dynamic] [--variant default|saml] COM
 | `main_base.yml`           | clippy, cargo-deny, cargo-test, packaging            |
 | `packaging.yml`           | Multi-platform packaging (Linux/ARM/macOS) + Docker  |
 | `packaging-tests.yml`     | Install packages in Docker containers and verify     |
+| `release.yml`             | Manual Git-flow release (shared `reusable_workflows` release workflow) |
 
 ### Releasing
 
-1. On `release/X.Y.Z` from `develop`, fold `CHANGELOG/*.md` into a new
-   `## [X.Y.Z] - YYYY-MM-DD` entry of `CHANGELOG.md` and delete those files (manual).
-2. Run `bash .github/scripts/release/release.sh <old> <new>`: it bumps every versioned
-   file and `Cargo.lock`, and warns about leftovers or a missing changelog entry.
-3. Commit `build: release X.Y.Z` and merge the branch into `develop` through a PR
-   (packaging CI runs on it).
-4. Bring `main` up to `develop` (PR `develop` → `main`), then tag `X.Y.Z` on `main`.
-   The tag build publishes the GitHub release assets, the Docker images and the crates.
-   If `main` received commits of its own, merge `main` back into `develop`.
+1. On `develop` (through a PR), fold `CHANGELOG/*.md` into the `## [X.Y.Z] - YYYY-MM-DD`
+   entry of `CHANGELOG.md`, move those files to `CHANGELOG/X.Y.Z/` and link each of them
+   from that entry (manual). If `CHANGELOG.md` already
+   holds the `## [X.Y.Z]` heading, complete that entry instead of adding one. The workflow fails while
+   `CHANGELOG/*.md` fragments remain at the top of `CHANGELOG/` or the top changelog
+   heading differs from `X.Y.Z`.
+2. Run the **Release (Git-flow)** workflow (`release.yml`, `workflow_dispatch`) with
+   `old-version` (current `Cargo.toml` version) and `version` (`X.Y.Z`). It creates
+   `release/X.Y.Z` from `develop`, bumps the versioned files with
+   `.github/scripts/release/prepare.sh` (`release.sh`), runs `verify.sh` (version checks and
+   tests), waits for `pr.yml` on the release branch, merges the exact release tree into `main`,
+   tags `X.Y.Z`, merges the release into `develop` and deletes the branch. It uses the
+   `PAT_TOKEN` organization secret.
+3. The tag build publishes the GitHub release assets, the Docker images and the crates.
+4. If a run fails, push a fix to `release/X.Y.Z` when its CI failed, then rerun the workflow
+   with the same inputs: finished steps are skipped. Nothing is force-pushed.
 
-Never tag before the version bump: the tag build packages whatever `Cargo.toml` says.
+`bash .github/scripts/release/release.sh <old> <new>` (`mise run release:bump`) runs the
+version bump alone, for local checks. The release scripts are tested by
+`python3 -m unittest discover -s tests -p release_test.py` (CI job `release-tests`,
+pre-commit hook `release-tests`).
 
 ### Database test environment
 
@@ -429,6 +452,8 @@ Fix all clippy warnings before considering the task complete.
 | `tokenExpired` / JWT validation error                    | Feature `no_jwt_validation` disabled in prod       | Check configuration; check token TTL                 |
 | `gh` command hangs                                       | Interactive pager opened                           | Use `GH_PAGER=cat gh ...`                            |
 | Rocky Linux GLIBC compatibility error                    | Binary compiled against glibc > 2.34               | Ensure pkgs234 (glibc 2.34) stdenv is used in Nix   |
+| `refusing to start: … public test key(s)` at startup     | Config points at `server/src/tests/certificates/`  | Use real keys; dev/tests only: `insecure_allow_test_keys = true` |
+| `admin` / `change_me` login returns 401                  | No default password since #137                     | Set `[bootstrap_admin]`, or read the generated password in the log |
 
 ---
 

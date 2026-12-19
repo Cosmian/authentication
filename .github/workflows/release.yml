@@ -1,0 +1,47 @@
+---
+name: Release (Git-flow)
+
+# Prepares release/X.Y.Z, validates it (pr.yml), merges it into main, tags it,
+# merges it into develop and lets the tag workflows publish (GitHub release
+# assets, Docker images, crates).
+# Before the first dispatch, consolidate CHANGELOG/*.md into the '## [X.Y.Z]' entry
+# of CHANGELOG.md, move the fragments to CHANGELOG/X.Y.Z/ and link them from that
+# entry (see "Releasing" in AGENTS.md).
+# PAT_TOKEN (Cosmian organization secret) must trigger workflows and be allowed to
+# update protected refs.
+# Candidate validation (pr.yml on release/**) builds the Nix packages on the
+# supported platforms; the Docker images are first built when the tag is pushed.
+# If validation fails, push a fix to release/X.Y.Z, then rerun with the same inputs.
+on:
+  workflow_dispatch:
+    inputs:
+      old-version:
+        description: Current workspace version
+        required: true
+        type: string
+      version:
+        description: Release version
+        required: true
+        type: string
+
+jobs:
+  release:
+    permissions:
+      contents: read
+      actions: read
+    # Pinned to the head of Cosmian/reusable_workflows#65; re-pin to a commit of its target branch once merged.
+    uses: Cosmian/reusable_workflows/.github/workflows/release.yml@24022c036455ea6ef602cf537b3ca72ffb7eba9e
+    with:
+      old-version: ${{ inputs.old-version }}
+      version: ${{ inputs.version }}
+      already-prepared: ${{ inputs.old-version == inputs.version }}
+      validation-workflow: pr.yml
+      allowed-paths: |
+        Cargo.toml
+        Cargo.lock
+        server/Cargo.toml
+        admin-ui/package.json
+        e2e/package.json
+        charts/cosmian-auth-verifier/Chart.yaml
+    secrets:
+      token: ${{ secrets.PAT_TOKEN }}

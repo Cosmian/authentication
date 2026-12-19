@@ -10,7 +10,7 @@ All endpoints are served over **HTTPS only**. The base URL is `https://{host}:{p
 
 - [Public Endpoints](#public-endpoints)
 - [Authentication — Login and Session Claims](#authentication--login-and-session-claims)
-  - [`POST /certify`](#post-certifyrealmrealm_id)
+  - [`POST /certify`](#post-certify)
 - [SAML 2.0 Single Sign-On](#saml-20-single-sign-on)
 - [Session Management](#session-management)
 - [Machine Authentication (AppRole / Kubernetes / Token)](#machine-authentication-approle--kubernetes--token)
@@ -67,13 +67,26 @@ Returns the JSON Web Key Set containing the server's public key(s) for JWT signa
 
 ---
 
-### `GET /.well-known/certificate-jwks.json`
+### `GET /.well-known/certify-ca/{realm_id}`
 
-Returns the JSON Web Key Set for the **certificate** signing key used by `POST /certify` —
-deliberately a separate document from `/.well-known/jwks.json`, since certificates are
-signed with a key distinct from the session JWT key. Same response shape as above.
+Returns the self-signed certificate of the realm's `POST /certify` CA, PEM
+(`application/pem-certificate-chain`). This certificate, or its public key, is the realm's
+trust anchor: a relying party pins it beforehand and verifies the realm's certificates
+against it alone.
 
-**Response — `404 Not Found`** — certificate signing is not configured on this server.
+Each realm has its own ECDSA P-384 key pair, and every signature uses `ecdsa-with-SHA384`.
+The CA (`CN=<realm_id>`, `CA:TRUE, pathlen:0`, `keyCertSign, cRLSign`, valid from
+2026-01-01 to 9999-12-31) is derived from the `master_key` of `[certificate_ca_params]` and
+the realm ID, so it is the same on every call, restart and replica, and nothing is stored.
+A realm deleted and then recreated with the same ID gets the same CA back, which still
+verifies the certificates issued before, until they expire: do not reuse a realm ID. Replacing
+the master key replaces every realm's CA; use one master key per environment. The server
+keeps no revocation list. A realm whose ID exceeds 64 characters, the bound of a
+`commonName`, has no CA: both this endpoint and `POST /certify` answer 500 for it.
+
+**Response — `404 Not Found`** — no such realm.
+
+**Response — `500 Internal Server Error`** — no `[certificate_ca_params]` on this server.
 
 ---
 
@@ -91,17 +104,19 @@ Authenticate a client and issue a session cookie. The authentication method is d
 | JWT Bearer         | `Authorization: Bearer <jwt_token>`                |
 | Client Certificate | Client certificate in TLS handshake                |
 
-#### Request body (optional — for the TOTP code)
+#### Request body (optional — TOTP code, new password)
 
 ```json
 {
-  "totp_code": "482913"
+  "totp_code": "482913",
+  "new_password": "a-new-password"
 }
 ```
 
-| Field       | Type               | Description                          |
-| ----------- | ------------------ | ------------------------------------ |
-| `totp_code` | `String` \| `null` | TOTP verification code for 2FA step  |
+| Field          | Type               | Description                                                                                                  |
+| -------------- | ------------------ | ------------------------------------------------------------------------------------------------------------ |
+| `totp_code`    | `String` \| `null` | TOTP verification code for 2FA step                                                                          |
+| `new_password` | `String` \| `null` | New password, sent after the server answered `ChangePassword`. At least 12 characters, not `change_me`, different from the current password; otherwise `400`. |
 
 **Response — `200 OK`**
 
@@ -118,6 +133,10 @@ Set-Cookie header: `_ea_=<cookie_string>; HttpOnly; Secure; SameSite=Strict`
 | ------------ | ----------------------------------------------------------- | ----------------------------------------------------------- |
 | `next_step`  | `"Authenticated"` \| `"TotpRequired"` \| `"ChangePassword"` | What the client should do next                              |
 | `session_id` | `String` \| `null`                                          | UUID of the new session (only present when `Authenticated`) |
+
+**Response — `200 OK` with `"next_step": "ChangePassword"`** — the password is right but must be changed (`change_password` is set, and the realm does not allow expired passwords; realm `_` never does). **No session is opened** and no cookie is set. Re-submit the request, with the same credentials, with `new_password`: the password is replaced and the session opened. When TOTP applies, the code is checked first.
+
+**Response — `429 Too Many Requests`** — the per-IP limit, or the per-account backoff after repeated failures (with a `Retry-After` header), applies. See [Login Protection](server_configuration.md#login-protection).
 
 **Response — `401 Unauthorized`** — credentials invalid or missing.
 
@@ -151,51 +170,116 @@ See [Data Types — ClientClaims](#clientclaims) for the full field reference.
 
 ---
 
-### `POST /certify?realm={realm_id}`
+### `POST /certify`
 
 Certify a verification (public) key under the identity of the currently authenticated
-session. Returns a long-lived, ES256-signed certificate binding the caller's `realm_id`,
-`sub` and `auth_scheme` to the supplied key — signed with a dedicated certificate signing
-key, entirely separate from the session JWT key, so the certificate can never be presented
-back as a session cookie/token.
+session. Returns a standard X.509 v3 certificate issued by the session realm's CA (see
+[`GET /.well-known/certify-ca/{realm_id}`](#get-well-knowncertify-carealm_id)). The
+certificate contains only standard X.509 fields, so a relying party verifies it like any
+other certificate.
 
-**Authentication:** Session cookie (`_ea_` cookie).
+The certificate carries no realm field: the realm is the issuing CA. A relying party
+establishes it by verifying the certificate against that realm's CA certificate, pinned
+beforehand. It must never read the realm from the issuer name or from a subject attribute:
+any CA can write `CN=<realm_id>`.
+
+The server takes no proof that the caller holds the private key of `verification_key`: a
+caller can have someone else's public key certified under its own identity. The certificate
+therefore asserts `digitalSignature` only, not `nonRepudiation`. A relying party must not
+attribute content to the certificate's subject on the signature alone: it obtains proof of
+possession itself (for example by having the holder sign a challenge), or requires the
+signed content to name the certificate or its subject.
+
+**Authentication:** Session cookie (`_ea_` cookie). The realm and `sub` come from the
+session, never from the request.
 
 **Request body:**
 
 ```json
 {
   "verification_key": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
-  "claims": ["as_registrant"],
+  "claims": ["serialNumber", "email"],
   "exclude_sub": false
 }
 ```
 
-| Field               | Type       | Description                                                                                                                                     |
-| ------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `verification_key`  | `String`   | PEM-encoded public key to certify                                                                                                                |
-| `claims`            | `String[]` | Optional, default `[]`. Names of the session's [extra claims](#userpass) to copy into the certificate. Only names both listed here and present in the session are included — nothing is copied by default. |
-| `exclude_sub`       | `bool`     | Optional, default `false`. Omit `sub` from the certificate. Only allowed when `claims` yields at least one claim actually present in the session — a certificate can't identify nobody. |
+| Field               | Type     | Description |
+| ------------------- | -------- | ----------- |
+| `verification_key`  | `String` | PEM P-384 public key (`SubjectPublicKeyInfo`, `-----BEGIN PUBLIC KEY-----`) to certify, at most 8192 bytes. |
+| `claims`            | `array`  | Optional, default `[]`. Standard attributes to write (see the table below), each from the session's [extra claim](#userpass) of the same name. Only attributes whose claim is present in the session are written; nothing is by default. |
+| `exclude_sub`       | `bool`   | Optional, default `false`. Leave `sub` out of the certificate. Requires at least one listed claim actually present in the session, since a certificate must identify its holder. |
+
+The request chooses which attributes to fill, never which claim fills them: an attribute
+always takes the extra claim of its own name, so the realm admin, who sets the extra claims,
+decides what each attribute says.
+
+| Attribute (= claim name) | Written to                                  | Max length |
+| ------------------------ | ------------------------------------------- | ---------- |
+| `organizationName`       | subject DN `O` (2.5.4.10)                   | 64         |
+| `title`                  | subject DN `title` (2.5.4.12)               | 64         |
+| `givenName`              | subject DN `givenName` (2.5.4.42)           | 32768      |
+| `surname`                | subject DN `SN` (2.5.4.4)                   | 32768      |
+| `pseudonym`              | subject DN `pseudonym` (2.5.4.65)           | 128        |
+| `serialNumber`           | subject DN `serialNumber` (2.5.4.5), PrintableString | 64 |
+| `email`                  | subjectAltName `rfc822Name`, RFC 5321 dot-atom mailbox | 255 |
+| `uri`                    | subjectAltName `uniformResourceIdentifier`, absolute URI of RFC 3986 characters | 255 |
+
+A claim value must be a JSON string or number (written as a string), non-empty, and within
+the attribute's maximum length in characters (the upper bounds of RFC 5280 Appendix A for the
+DN attributes). It must also be left unchanged by the RFC 4518 string preparation that DN
+comparison applies, case folding aside: no control or formatting characters (such as
+zero-width spaces, soft hyphens or bidi overrides), no whitespace other than U+0020, no
+leading, trailing or repeated space, and in Unicode normalization form KC (so no full-width
+letters, for example). The same holds for `sub` when it is the `CN`.
+
+The certificate contains:
+
+- **Subject:** the listed DN attributes, in the order of the table above, with `OU` after
+  `O`, then `CN`. `OU` is the method the session authenticated with (`username-password`,
+  `jwt`, `fido2`, `digital-credentials`, `client-certificate` or `saml`): the same `sub`
+  authenticated by two methods is two identities, and gets two distinct subjects. `CN` is
+  `sub` (64 characters at most). With `exclude_sub`, it is the hex SHA-256 of the certified
+  key's DER `SubjectPublicKeyInfo`: no claim ever fills the `CN`. DN comparison ignores
+  case: a username created through [`POST /realms/{realm_id}/userpass`](#post-realmsrealm_iduserpass)
+  is lowercase ASCII, so two of them never give equal subjects, but a username created
+  before that rule, and the `sub` of the other methods (taken as the identity provider
+  gives it), may differ from another only in case. A relying party that tells holders
+  apart by subject must not rely on case.
+- **Issuer:** the realm's CA (`CN=<realm_id>`).
+- **Validity:** from 5 minutes before now (clock skew) to now plus the realm's
+  `certificate_max_age_seconds`, capped at the CA's own expiry.
+- **Serial number:** 128 random bits.
+- **Extensions:**
+  - `basicConstraints CA:FALSE` and `keyUsage digitalSignature` (both critical);
+  - subject and authority key identifiers;
+  - `subjectAltName`, when `email` or `uri` is written.
 
 **Response — `200 OK`**
 
 ```json
 {
-  "certificate": "eyJhbGciOiJFUzI1NiJ9..."
+  "certificate": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+  "ca_certificate": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
 }
 ```
 
-`certificate` is a compact JWS (`alg: ES256`) whose payload is a
-[`CertificateClaims`](#certificateclaims) object.
+| Field            | Type     | Description |
+| ---------------- | -------- | ----------- |
+| `certificate`    | `String` | The issued certificate, PEM |
+| `ca_certificate` | `String` | The realm's CA certificate that issued it, PEM (the same as `/.well-known/certify-ca/{realm_id}`; take the anchor from there, not from this response) |
 
-**Response — `400 Bad Request`** — `verification_key` missing, empty, not PEM-shaped
-(`-----BEGIN ...`/`-----END ...`), or longer than 8192 bytes; or `exclude_sub: true` while
-the requested/present intersection of `claims` is empty.
+**Response — `400 Bad Request`** in any of these cases:
+
+- `verification_key` is empty, longer than 8192 bytes, or not a PEM P-384
+  `SubjectPublicKeyInfo`;
+- `claims` names something other than an attribute of the table above;
+- a claim value is not a string or a number, or doesn't fit its attribute;
+- `sub` is longer than 64 characters or breaks the value rules above, without `exclude_sub`;
+- `exclude_sub: true` while no listed claim is present in the session.
 
 **Response — `401 Unauthorized`** — no valid session cookie.
 
-**Response — `500 Internal Server Error`** — certificate signing is not configured on this
-server (no `certificate_jwt_params`).
+**Response — `500 Internal Server Error`** — no `[certificate_ca_params]` on this server.
 
 ---
 
@@ -256,19 +340,20 @@ certificate, `AuthnRequestsSigned="true"`), to import into the IdP.
 
 ## Session Management
 
+Every `/sessions` call needs a valid `_ea_` cookie. A caller reaches its **own** sessions (same realm and username, any auth scheme); admins also reach the sessions of the realms they may manage (a realm admin its own realms, the super admin `_` and the realms that have no admin of their own yet). A session the caller may not access is reported as not found, and a refused call returns `403`. `session_id` is the SHA-256 (hex) of the `_ea_` cookie value, and the cookie value itself is never returned.
+
 ### `GET /sessions/{session_id}`
 
-Retrieve session data by session ID. Returns `null` (not an error) when the session does not exist or has expired.
+Retrieve session data by session ID. Returns `null` (not an error) when the session does not exist, has expired, or is not one the caller may access.
 
 **Response — `200 OK`** (session found)
 
 ```json
 {
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
+  "session_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "realm_id": "my-service",
   "username": "alice",
   "auth_scheme": "up",
-  "cookie_string": "eyJ…",
   "max_age_seconds": 3600,
   "max_stale_age_seconds": 1800,
   "created_at": 1744996400
@@ -316,7 +401,7 @@ Retrieve session data and optionally apply a bulk logout action in the same requ
 
 ### `POST /sessions/realms/{realm_id}/clients`
 
-Return all session IDs for a set of authenticated clients in a realm.
+Return all session IDs for a set of authenticated clients in a realm. Admins of the realm may ask for any client; everybody else only for their own username (`403` otherwise).
 
 #### Request body
 
@@ -342,7 +427,7 @@ Return all session IDs for a set of authenticated clients in a realm.
 
 ### `DELETE /sessions`
 
-Delete sessions by ID.
+Delete sessions by ID. Every session must be the caller's own or belong to a realm the caller administers; otherwise the request is refused with `403` and nothing is deleted.
 
 #### Request body
 
@@ -360,7 +445,7 @@ Delete sessions by ID.
 
 ### `DELETE /sessions/expired`
 
-Delete all expired sessions from the session store.
+Delete all expired sessions from the session store. Super admins only.
 
 **Response — `204 No Content`** — empty body.
 
@@ -368,7 +453,7 @@ Delete all expired sessions from the session store.
 
 ### `DELETE /sessions/realms/{realm_id}`
 
-Delete all sessions for a given realm (administrative bulk logout).
+Delete all sessions for a given realm (administrative bulk logout). Admins of that realm only.
 
 **Response — `204 No Content`** — empty body.
 
@@ -376,11 +461,11 @@ Delete all sessions for a given realm (administrative bulk logout).
 
 ## Machine Authentication (AppRole / Kubernetes / Token)
 
-Endpoints for machine-to-machine authentication. These sit under the `/auth/` prefix. Login endpoints are **unauthenticated** (the credential is the request body). Role management endpoints require an active admin session cookie. Token self-service endpoints require a valid `X-Vault-Token` header.
+Endpoints for machine-to-machine authentication. These sit under the `/auth/` prefix. Login endpoints are **unauthenticated** (the credential is the request body). Role management endpoints require a super admin session cookie. Token self-service endpoints require a valid `X-Vault-Token` header.
 
 For complete request/response examples and field descriptions see [app_auth_api.md](app_auth_api.md).
 
-### `POST /auth/approle/login`
+### `POST /v1/auth/approle/login`
 
 Exchange a `role_id` + `secret_id` pair for an opaque app token. Also accepts `PUT` (SPIRE compatibility).
 
@@ -519,7 +604,7 @@ List all AppRole role names. Requires admin session cookie.
 
 ---
 
-### `POST /auth/kubernetes/login`
+### `POST /v1/auth/kubernetes/login`
 
 Exchange a Kubernetes service-account JWT for an app token.
 
@@ -586,7 +671,7 @@ Delete a Kubernetes role. Requires admin session cookie.
 
 ---
 
-### `GET /auth/token/lookup-self`
+### `GET /v1/auth/token/lookup-self`
 
 Validate an app token and return its metadata.
 
@@ -615,7 +700,7 @@ X-Vault-Token: hvs.AAAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRob
 
 ---
 
-### `POST /auth/token/renew-self`
+### `POST /v1/auth/token/renew-self`
 
 Extend a renewable token's TTL back to its configured `lease_duration`.
 
@@ -643,7 +728,7 @@ X-Vault-Token: hvs.AAAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRob
 
 ---
 
-### `POST /auth/token/revoke-self`
+### `POST /v1/auth/token/revoke-self`
 
 Immediately invalidate the current token.
 
@@ -663,7 +748,8 @@ Realm CRUD endpoints live under `/admins/realms`. Creating, updating, and deleti
 
 ### `POST /admins/realms`
 
-Create a new realm. Super admin only.
+Create a new realm. Super admin only. The realm ID must be non-empty and use only ASCII
+letters, digits, `_` and `-`.
 
 #### Request body
 
@@ -681,6 +767,8 @@ Create a new realm. Super admin only.
 ```
 
 **Response — `201 Created`** — created `Realm` object.
+
+**Response — `400 Bad Request`** — invalid realm ID.
 
 **Response — `409 Conflict`** — realm ID already exists.
 
@@ -707,7 +795,7 @@ Retrieve a realm by ID. Realm admins may only retrieve realms they administer.
 
 ### `PUT /admins/realms/{realm_id}`
 
-Replace a realm's configuration. Super admin only. Returns the updated realm.
+Replace a realm's configuration. An admin of the realm, or a super admin while the realm has no admin of its own. Returns the updated realm.
 
 #### Request body — same shape as `POST /admins/realms`
 
@@ -717,7 +805,7 @@ Replace a realm's configuration. Super admin only. Returns the updated realm.
 
 ### `DELETE /admins/realms/{realm_id}`
 
-Delete a realm and all associated data. Super admin only.
+Delete a realm and all associated data. An admin of the realm, or a super admin (always, even when the realm has its own admins).
 
 **Response — `204 No Content`** — empty body.
 
@@ -760,6 +848,8 @@ List all username/password credentials across every realm. Super admin only.
 
 Create a new `Admin` record. Super admins may create any admin. Realm admins may create an admin only if every realm in the new admin's `realms` list is one they administer.
 
+A `userpass` may only name a login the caller manages (the [`_` login rule](authorization_and_administration.md#the-_-login-rule): every admin already using it, or a super admin when none does) and that no other admin is linked to (`409`). A `jwt`, `fido2` or `client_certificate` already used by another admin is refused: `403` if the caller does not manage that admin, else `409`. Anything in `totp_*` is ignored: 2FA is enabled through the TOTP endpoints only.
+
 #### Request body
 
 ```json
@@ -770,10 +860,7 @@ Create a new `Admin` record. Super admins may create any admin. Realm admins may
   "jwt": null,
   "fido2": null,
   "digital_credentials": null,
-  "client_certificate": null,
-  "totp_enabled": false,
-  "totp_secret": null,
-  "totp_auth_url": null
+  "client_certificate": null
 }
 ```
 
@@ -781,14 +868,12 @@ Create a new `Admin` record. Super admins may create any admin. Realm admins may
 | --------------------- | ------------------ | ---------------------------------------------------------- |
 | `id`                  | `String`           | Unique user identifier                                     |
 | `realms`              | `String[]`         | Realms this user administers. Use `["_"]` for super admin. |
-| `userpass`            | `String` \| `null` | Username key referencing the `userpass` credential table   |
+| `userpass`            | `String` \| `null` | Username of the admin's `_` login (see above)              |
 | `jwt`                 | `String` \| `null` | JWT subject identifier                                     |
 | `fido2`               | `String` \| `null` | FIDO2 identifier (future)                                  |
 | `digital_credentials` | `Object` \| `null` | Key-value map of digital credential identifiers (future)   |
 | `client_certificate`  | `String` \| `null` | Client certificate identifier                              |
-| `totp_enabled`        | `bool` \| `null`   | Whether TOTP is active for this user                       |
-| `totp_secret`         | `String` \| `null` | Base32-encoded TOTP secret (read-only via API)             |
-| `totp_auth_url`       | `String` \| `null` | `otpauth://` URL for QR code enrollment (read-only)        |
+| `totp_enabled`        | `bool` \| `null`   | Read-only: whether TOTP is active. Ignored in request bodies. The TOTP secret is never returned. |
 
 **Response — `201 Created`** — created `Admin` object.
 
@@ -824,7 +909,7 @@ Delete an admin record.
 
 ### `GET /admins`
 
-List all admins. Super admin only.
+List admins. A super admin gets every admin; a realm admin gets the admins whose realms it all administers (itself included).
 
 **Response — `200 OK`** — array of `Admin` objects.
 
@@ -832,17 +917,19 @@ List all admins. Super admin only.
 
 ### `PUT /admins/{admin_id}/realms/{realm_id}`
 
-Add a realm to an admin's `realms` list.
+Add a realm to an admin's `realms` list. Only this membership is written, so concurrent calls changing the memberships of one admin all take effect.
 
-**Response — `200 OK`** — updated `Admin` object.
+**Response — `200 OK`** — the `Admin` object as stored after the change.
+
+**Response — `409 Conflict`** — the admin or the realm was deleted while the request ran.
 
 ---
 
 ### `DELETE /admins/{admin_id}/realms/{realm_id}`
 
-Remove a realm from an admin's `realms` list.
+Remove a realm from an admin's `realms` list. Only this membership is deleted, like in the `PUT` above.
 
-**Response — `200 OK`** — updated `Admin` object.
+**Response — `200 OK`** — the `Admin` object as stored after the change.
 
 ---
 
@@ -871,14 +958,17 @@ Create a username/password credential in a realm.
 | Field              | Type               | Description                                                                                                                                  |
 | ------------------ | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `realm`            | `String`           | Realm ID (must match path parameter)                                                                                                          |
-| `username`         | `String`           | Credential username                                                                                                                            |
+| `username`         | `String`           | Credential username: lowercase ASCII letters, digits and `._@+-` only, so that two usernames of a realm never differ only in case. Rejected with `400` otherwise. |
 | `password_hash`    | `String`           | Server-computed stored password hash (a PHC string). Ignored on input — use `password_input` instead. Always empty in responses.              |
 | `password_input`   | `object` \| absent | How to set the password: `{ "plaintext": "<password>" }`, hashed with Argon2id by the server before storage; or `{ "hashed": "<PHC string>" }`, stored as-is — for provisioning a credential without ever sending its plaintext to this server, and must use exactly this server's own Argon2id cost parameters (`m=65536,t=3,p=4`). Rejected with `400` if it doesn't parse as PHC, isn't `argon2id`, or its cost parameters don't match exactly. Required on create.                            |
-| `change_password`  | `bool`             | When `true`, the next login returns `"ChangePassword"` next step                                                                              |
+| `change_password`  | `bool`             | When `true`, the next login returns the `"ChangePassword"` next step (and opens no session) until the password is changed, unless the realm allows expired passwords |
 | `roles`            | `String[]`         | Optional, default `[]`. RBAC roles assigned to this user, emitted in the session JWT's `roles` claim.                                         |
-| `extra_claims`     | `object` \| `null` | Optional. Arbitrary extra claims merged into the session JWT on username/password login, and selectively exposed via [`POST /certify`](#post-certifyrealmrealm_id)'s `claims` field. Rejected with `400` if it also uses a reserved claim name, or if its serialized size exceeds 4 KiB. |
+| `extra_claims`     | `object` \| `null` | Optional. Arbitrary extra claims merged into the session JWT on username/password login, and, when named like a certificate attribute (`email`, `serialNumber`, …), written into a [`POST /certify`](#post-certify) certificate that lists that attribute. Rejected with `400` if it also uses a reserved claim name, or if its serialized size exceeds 4 KiB. |
 
 **Response — `201 Created`** — created `UserPass` object.
+
+**Response — `400 Bad Request`** — `username` is empty or not made of lowercase ASCII
+letters, digits and `._@+-`; or `password_input` or `extra_claims` is invalid (see above).
 
 **Response — `409 Conflict`** — a credential for this `(realm, username)` already exists,
 including on a byte-for-byte resubmission of the same data: telling the two cases apart
@@ -931,9 +1021,11 @@ Delete a credential.
 
 See [two_factor_authentication.md](two_factor_authentication.md) for the full enrollment flow.
 
+2FA exists only for **admin logins**, in realm `_`, and is stored on the admin record using the login. The caller must manage that login (the [`_` login rule](authorization_and_administration.md#the-_-login-rule)), otherwise `403`. In any other realm the three endpoints answer `400`.
+
 ### `POST /realms/{realm_id}/totp/generate`
 
-Generate a TOTP secret for a user. The secret is **not stored** at this point — it is only persisted after a successful verification call.
+Generate a TOTP secret for an admin login. The secret is **not stored** at this point — it is only persisted after a successful verification call.
 
 **Query parameters:** `realm={realm_id}`
 
@@ -1065,11 +1157,11 @@ described in [SAML 2.0 single sign-on](saml.md#step-2--configure-the-realm).
   "fido2": null,
   "digital_credentials": null,
   "client_certificate": null,
-  "totp_enabled": false,
-  "totp_secret": null,
-  "totp_auth_url": null
+  "totp_enabled": false
 }
 ```
+
+`totp_enabled` is read-only; the TOTP secret and enrolment URL are never returned, and 2FA fields in request bodies are ignored.
 
 ### `UserPass`
 
@@ -1089,15 +1181,14 @@ described in [SAML 2.0 single sign-on](saml.md#step-2--configure-the-realm).
 > `{ "hashed": "<PHC string>" }` in `password_input` on create/update — see
 > [`POST /realms/{realm_id}/userpass`](#post-realmsrealm_iduserpass).
 
-### `SessionData`
+### `SessionInfo`
 
 ```json
 {
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
+  "session_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "realm_id": "my-service",
   "username": "alice",
   "auth_scheme": "up",
-  "cookie_string": "eyJ…",
   "max_age_seconds": 3600,
   "max_stale_age_seconds": 1800,
   "created_at": 1744996400
@@ -1136,22 +1227,3 @@ The JWT payload returned by `GET /whoami`:
 Any keys from `UserPass.extra_claims` are also present as top-level claims for
 username/password sessions, and the attributes mapped by the realm's `attribute_claim_map`
 for SAML sessions.
-
-### `CertificateClaims`
-
-The JWT payload returned (base64url-encoded, inside the `certificate` field) by
-`POST /certify`. Deliberately a different shape from `ClientClaims` — no `roles`, no
-`as_*`-prefixed names — and signed with a different key, so it cannot be confused with, or
-substituted for, a session token.
-
-| Claim               | Type     | Description                             |
-| -------------------- | -------- | ---------------------------------------- |
-| `realm_id`           | `String` | Realm the caller authenticated to        |
-| `sub`                | `String` \| absent | Subject (authenticated username). Absent when the request set `exclude_sub: true`. |
-| `auth_scheme`        | `String` | Auth scheme used to establish the session (`up`/`jwt`/`cc`/`f2`/`dc`/`sa`) |
-| `verification_key`   | `String` | The certified PEM public key             |
-| `iat`                | `i64`    | Issued-at (Unix seconds)                 |
-| `exp`                | `i64`    | Expiration (Unix seconds) — realm's `certificate_max_age_seconds` |
-
-Any names listed in the `/certify` request's `claims` field are also present as top-level
-claims, copied from the session's own extra claims.

@@ -101,6 +101,13 @@ repos:
 
   - repo: local
     hooks:
+      - id: release-tests
+        name: release scripts tests
+        language: system
+        entry: python3 -m unittest discover -s tests -p release_test.py
+        files: ^(tests/release_test\.py|\.github/scripts/release/)
+        pass_filenames: false
+
       - id: cargo-fmt
         name: cargo fmt
         language: system

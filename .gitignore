@@ -7,3 +7,7 @@ admin-ui/dist/
 .qwen
 Dockerfile
 .dockerignore
+# SQLite databases are local data, never source
+*.db
+*.db-shm
+*.db-wal

@@ -40,6 +40,20 @@ impl AuthDbError {
             Self::Sql(e)
         }
     }
+
+    /// Maps a `sqlx::Error` from an INSERT that references another table to `Conflict` when
+    /// the referenced row does not exist (a foreign-key violation), or `Sql` otherwise. A
+    /// referenced row that is deleted between a read and the insert is a normal outcome of
+    /// concurrent requests, not a database failure.
+    pub fn from_reference_error(e: sqlx::Error, conflict_message: impl Into<String>) -> Self {
+        if e.as_database_error()
+            .is_some_and(|db_err| db_err.is_foreign_key_violation())
+        {
+            Self::Conflict(conflict_message.into())
+        } else {
+            Self::Sql(e)
+        }
+    }
 }
 
 impl From<AuthDbError> for crate::AuthError {

@@ -13,7 +13,11 @@ export const SEEDED_REALM = process.env.SP_REALM ?? "sso-demo";
 export const UI_REALM = process.env.SP_UI_REALM ?? "sso-ui";
 
 export const ALICE = { username: "alice", password: "alice-pw" };
-export const ADMIN = { username: "admin", password: "change_me" };
+/** Super admin of the SAML stack; the password is set by stack.sh (E2E_ADMIN_PASSWORD). */
+export const ADMIN = {
+    username: "admin",
+    password: process.env.E2E_ADMIN_PASSWORD ?? "saml-e2e-admin-password",
+};
 
 export type Claims = Record<string, unknown> & { sub: string; as_as: string; as_rid: string; roles?: string[] };
 

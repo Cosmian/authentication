@@ -53,6 +53,9 @@ fi
 UI_FILES=$(find "$(dirname "$UI_INDEX")" -type f | wc -l)
 echo "Admin UI check PASSED ($UI_FILES files at usr/share/auth_verifier/admin-ui/)"
 
+# No database, private key, public test fixture or dev configuration may be shipped
+bash "$(dirname "${BASH_SOURCE[0]}")/check_package_contents.sh" "$TMPDIR_EXTRACT"
+
 echo "==========================================="
 echo "Smoke test PASSED for $RPM_FILE"
 echo "==========================================="

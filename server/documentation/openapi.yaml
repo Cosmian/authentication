@@ -15,7 +15,8 @@ info:
     Authorization: Basic <base64(username:password)>
     ```
     The server responds with `Set-Cookie: _ea_=<value>; HttpOnly; Secure; SameSite=Strict`.
-    Pass this cookie on every subsequent admin request.
+    Pass this cookie on every subsequent admin request. A session opened on any other realm is
+    rejected with `401` on admin endpoints, even if its username matches an admin's login.
 
 servers:
   - url: https://localhost:8443
@@ -27,7 +28,10 @@ tags:
   - name: Auth
     description: Login and session claims
   - name: Sessions
-    description: Session store management
+    description: |
+      Session store management. Any valid session cookie may be used, but a caller only reaches
+      its own sessions (same realm and username) plus, for admins, those of the realms they
+      administer. Session data never includes the session cookie value.
   - name: Realms
     description: |
       Realm CRUD. Creation is super-admin-only. Once a realm has its own
@@ -43,26 +47,31 @@ tags:
     description: |
       Username/password credential management per realm. Requires
       administering the realm; a super admin qualifies only while the realm
-      has no admin of its own yet (claim-aware).
+      has no admin of its own yet (claim-aware). In the admin realm `_` the
+      credentials are the admins' logins: each one needs the caller to manage
+      every admin record using it (a super admin when none does), so realm
+      admins manage their own and their colleagues' logins, and the super
+      admin cannot touch those of a claimed realm's admins. Password hashes
+      are never returned.
   - name: TOTP
     description: |
-      Two-factor authentication management. Requires administering the
-      realm; a super admin qualifies only while the realm has no admin of
-      its own yet (claim-aware).
+      Two-factor authentication management, for admin logins in the admin
+      realm `_` only (any other realm answers 400). Requires managing the
+      login, as for its credential.
   - name: App Token
     description: |
-      App token self-service endpoints (`/auth/token/...`).
+      App token self-service endpoints (`/v1/auth/token/...`).
       Require a valid `X-Vault-Token` header.
   - name: AppRole
     description: |
       AppRole authentication (`/auth/approle/...`).
       The `login` endpoint is unauthenticated.
-      Role management (create, delete, list, secret-id) requires admin session cookie.
+      Role management (create, delete, list, secret-id) requires a super admin session cookie.
   - name: Kubernetes Auth
     description: |
       Kubernetes service-account JWT authentication (`/auth/kubernetes/...`).
       The `login` endpoint validates the JWT against the role's JWKS URL.
-      Role management requires admin session cookie.
+      Role management requires a super admin session cookie.
   - name: SAML
     description: |
       SAML 2.0 SP-initiated Web Browser SSO (`/saml/{realm_id}/...`). Present only on
@@ -91,7 +100,7 @@ components:
       name: X-Vault-Token
       description: |
         AppRole-compatible bearer token issued by this server's AppRole or
-        Kubernetes login endpoints.  Required on `/auth/token/*` endpoints.
+        Kubernetes login endpoints.  Required on `/v1/auth/token/*` endpoints.
 
   schemas:
 
@@ -265,6 +274,9 @@ components:
       properties:
         id:
           type: string
+          description: |
+            On create, ASCII letters, digits, `_` and `-` only (`^[a-zA-Z0-9_-]+$`), since the
+            ID is a URL path segment; rejected with 400 otherwise.
           example: my-service
         auth_params:
           $ref: '#/components/schemas/RealmAuthParams'
@@ -300,11 +312,18 @@ components:
         userpass:
           type: string
           nullable: true
-          description: Foreign key into the userpass table (username, not password).
+          description: |
+            Username of the admin's login, a credential of the admin realm `_` (a username, not a
+            password). Setting it needs the caller to manage every other admin record using that
+            login (a super admin when none does), and no other record may be linked to it (409).
           example: alice
         jwt:
           type: string
           nullable: true
+          description: |
+            JWT subject the admin logs in with. Another admin already using it makes the request
+            fail: 403 if the caller does not manage that admin, else 409. The same applies to
+            `fido2` and `client_certificate`.
           example:
         fido2:
           type: string
@@ -323,17 +342,12 @@ components:
         totp_enabled:
           type: boolean
           nullable: true
+          readOnly: true
+          description: |
+            Whether 2FA is active. Ignored in request bodies: 2FA is managed through the TOTP
+            endpoints, and an update keeps the stored 2FA. The TOTP secret and enrolment URL are
+            never returned.
           example: false
-        totp_secret:
-          type: string
-          nullable: true
-          description: Base32-encoded TOTP secret. Read-only via GET.
-          example:
-        totp_auth_url:
-          type: string
-          nullable: true
-          description: otpauth:// URL for QR code enrollment. Read-only via GET.
-          example:
       example:
         id: alice
         realms: [my-service]
@@ -343,8 +357,6 @@ components:
         digital_credentials:
         client_certificate:
         totp_enabled: false
-        totp_secret:
-        totp_auth_url:
 
     PasswordInput:
       description: |
@@ -384,6 +396,10 @@ components:
           example: my-service
         username:
           type: string
+          description: |
+            On create, lowercase ASCII letters, digits and `._@+-` only (`^[a-z0-9._@+-]+$`),
+            so that two usernames of a realm never differ only in case; rejected with 400
+            otherwise. A credential created before this rule keeps its username.
           example: alice
         password_hash:
           type: string
@@ -419,25 +435,21 @@ components:
           description: |
             Arbitrary extra claims set by the realm admin at enrollment. Merged into the
             session JWT's top-level claims on username/password login only (other auth
-            schemes never source claims from a UserPass row). Selectively exposed via
-            POST /certify when explicitly named in that request's `claims` field. Rejected
-            with 400 if its serialized size exceeds 4 KiB.
+            schemes never source claims from a UserPass row). A claim named like a
+            CertAttribute fills that attribute of a POST /certify certificate when the request
+            lists it. Rejected with 400 if its serialized size exceeds 4 KiB.
           example: {as_registrant: acme-corp}
-    SessionData:
+    SessionInfo:
       type: object
       description: |
-        ⚠️  SECURITY NOTE: `cookie_string` contains the raw JWT stored in the session and
-        `session_id` is the opaque lookup key. These fields MUST NOT be returned by any
-        admin list endpoint — doing so would expose all active JWTs to any authenticated
-        admin, enabling session hijacking via Bearer token replay.
-        A future `SessionSummary` schema (see openapi TODO) must be defined for list
-        endpoints, omitting `cookie_string` and `session_id`.
-      required: [session_id, realm_id, username, auth_scheme, cookie_string, max_age_seconds, max_stale_age_seconds, created_at]
+        A session as returned by `/sessions`. The stored session cookie value is the session
+        credential and is never returned.
+      required: [session_id, realm_id, username, auth_scheme, max_age_seconds, max_stale_age_seconds, created_at]
       properties:
         session_id:
           type: string
-          format: uuid
-          example: 550e8400-e29b-41d4-a716-446655440000
+          description: SHA-256 (hex) of the `_ea_` cookie value.
+          example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
         realm_id:
           type: string
           example: my-service
@@ -446,9 +458,6 @@ components:
           example: alice
         auth_scheme:
           $ref: '#/components/schemas/AuthScheme'
-        cookie_string:
-          type: string
-          example: eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig
         max_age_seconds:
           type: integer
           format: int64
@@ -471,6 +480,14 @@ components:
           nullable: true
           description: 6-digit TOTP code. Required when the previous response returned TotpRequired.
           example: '482913'
+        new_password:
+          type: string
+          nullable: true
+          description: |
+            New password, sent after the previous response returned ChangePassword. At least
+            12 characters, not `change_me`, different from the current password (400 otherwise).
+            The password is replaced and the session opened.
+          example: a-brand-new-password
 
     AuthenticationResult:
       type: object
@@ -524,73 +541,71 @@ components:
           example: my-service
       additionalProperties: true
 
+    CertAttribute:
+      type: string
+      description: |
+        Standard X.509 subject DN or subjectAltName (email, uri) attribute of a POST /certify
+        certificate, filled from the session extra claim of the same name (see the API
+        reference for the bounds of each value). There is no organizationalUnitName: the
+        certificate's OU is the method the session authenticated with.
+      enum:
+        - organizationName
+        - title
+        - givenName
+        - surname
+        - pseudonym
+        - serialNumber
+        - email
+        - uri
+
     CertifyRequest:
       type: object
       required: [verification_key]
       properties:
         verification_key:
           type: string
-          description: PEM-encoded public key to certify.
+          description: >
+            PEM P-384 public key (SubjectPublicKeyInfo) to certify, at most 8192 bytes. No
+            proof of possession of the private key is required.
           example: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
         claims:
           type: array
           items:
-            type: string
+            $ref: '#/components/schemas/CertAttribute'
           default: []
           description: |
-            Names of the session's extra claims (set via UserPass.extra_claims at
-            enrollment) to copy into the issued certificate. Only claims both requested
-            here and present in the session are included — nothing is copied by default.
-          example: [as_registrant]
+            Attributes to write, each from the session extra claim of the same name (set via
+            UserPass.extra_claims at enrollment). Only attributes whose claim is present in
+            the session are written — nothing is by default. A claim value must be a
+            non-empty string or number fitting its attribute, in NFKC, without control or
+            formatting characters, whitespace other than U+0020, or leading, trailing or
+            repeated spaces (the same holds for `sub`).
+          example: [serialNumber, email]
         exclude_sub:
           type: boolean
           default: false
           description: |
-            Omit `sub` (the authenticated username) from the certificate, for callers who
-            consider it sensitive. Only allowed when the requested/present intersection of
-            `claims` is non-empty — rejected with 400 otherwise, since a certificate must
-            identify its holder by at least one claim.
+            Leave `sub` (the authenticated username) out of the certificate: its CN is then
+            the hex SHA-256 of the certified key's DER SubjectPublicKeyInfo. Rejected with 400
+            unless a listed claim is present in the session, since a certificate must identify
+            its holder.
 
     CertifyResponse:
       type: object
-      required: [certificate]
+      required: [certificate, ca_certificate]
       properties:
         certificate:
           type: string
           description: >
-            Compact JWS (alg ES256) whose payload is a CertificateClaims object, signed with
-            a key distinct from the session JWT key.
-          example: eyJhbGciOiJFUzI1NiJ9...
-
-    CertificateClaims:
-      type: object
-      description: >
-        Payload of the JWS returned by POST /certify. Distinct shape from ClientClaims —
-        no `roles`, no `as_*`-prefixed names — so a certificate can never be confused
-        with, or substituted for, a session token. Any properties beyond those listed
-        below are claims explicitly requested via CertifyRequest.claims.
-      properties:
-        realm_id:
+            The issued X.509 certificate, PEM, issued by the session realm's CA, with only
+            standard fields, signed with ecdsa-with-SHA384.
+          example: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+        ca_certificate:
           type: string
-          example: my-service
-        sub:
-          type: string
-          nullable: true
-          description: 'Absent when the request set `exclude_sub: true`.'
-          example: alice
-        auth_scheme:
-          $ref: '#/components/schemas/AuthScheme'
-        verification_key:
-          type: string
-        iat:
-          type: integer
-          format: int64
-          example: 1744996400
-        exp:
-          type: integer
-          format: int64
-          example: 1776532400
-      additionalProperties: true
+          description: >
+            The realm's self-signed CA certificate that issued it, PEM (the one served by
+            /.well-known/certify-ca/{realm_id}).
+          example: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
 
     GetSessionRequest:
       type: object
@@ -688,6 +703,15 @@ components:
           example: Realm 'unknown' not found
 
     # ── AppRole Auth API ─────────────────────────────────────────────────────────────
+
+    VaultUserpassLoginRequest:
+      type: object
+      required: [password]
+      properties:
+        password:
+          type: string
+          description: Plaintext password of the userpass account.
+          example: alice-password
 
     AppRoleLoginRequest:
       type: object
@@ -1183,6 +1207,15 @@ paths:
 
         When TOTP is enabled the first response has next_step: TotpRequired.
         Re-submit the same request with totp_code filled in.
+
+        When the password must be changed (change_password set, realm not allowing expired
+        passwords; realm `_` never does) the response has next_step: ChangePassword and NO
+        session is opened. Re-submit the same request with new_password filled in. The TOTP
+        code, when applicable, is checked first.
+
+        Repeated failures are throttled: per client IP (the address forwarded in
+        X-Forwarded-For when the peer is a configured trusted proxy) and per account
+        (realm + username), both answering 429.
       parameters:
         - name: realm
           in: query
@@ -1209,13 +1242,18 @@ paths:
                 summary: Second step with TOTP code
                 value:
                   totp_code: '482913'
+              withNewPassword:
+                summary: Replace a password that must be changed
+                value:
+                  new_password: a-brand-new-password
       responses:
         '200':
           description: |
             Authentication result. Check next_step:
             - Authenticated — session cookie set, session_id present.
             - TotpRequired — re-submit with totp_code.
-            - ChangePassword — login succeeded but password has expired.
+            - ChangePassword — the password is right but must be changed; no session is opened.
+              Re-submit with new_password.
           content:
             application/json:
               schema:
@@ -1232,12 +1270,23 @@ paths:
                     next_step: TotpRequired
                     session_id:
                 changePassword:
-                  summary: Password expired
+                  summary: Password must be changed first
                   value:
                     next_step: ChangePassword
                     session_id:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '429':
+          description: |
+            Per-IP rate limit exceeded, or the account is throttled after repeated failed logins.
+            The per-account case carries a Retry-After header (seconds).
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait before the account may log in again.
 
   /saml/{realm_id}/login:
     get:
@@ -1399,17 +1448,11 @@ paths:
       summary: Certify a verification key under the current session's identity
       operationId: certify
       description: |
-        Issues a long-lived, ES256-signed certificate binding the caller's realm_id, sub and
-        auth_scheme to a caller-supplied verification key. Signed with a dedicated
-        certificate signing key, distinct from the session JWT key, so the result cannot be
-        presented back as a session cookie/token.
-      parameters:
-        - name: realm
-          in: query
-          required: true
-          schema:
-            type: string
-          example: my-service
+        Issues a standard X.509 v3 certificate for a caller-supplied P-384 key, signed with
+        ecdsa-with-SHA384 by the session realm's CA (see /.well-known/certify-ca/{realm_id}).
+        Subject CN is the session's sub (unless exclude_sub); each attribute listed in
+        `claims` takes the session extra claim of the same name. No proof of possession of
+        the key is required. The realm comes from the session, never from the request.
       security:
         - cookieAuth: []
       requestBody:
@@ -1427,80 +1470,47 @@ paths:
                 $ref: '#/components/schemas/CertifyResponse'
         '400':
           description: >
-            verification_key missing, empty, not PEM-shaped (-----BEGIN .../-----END ...),
-            or longer than 8192 bytes.
+            verification_key empty, longer than 8192 bytes, or not a PEM P-384
+            SubjectPublicKeyInfo; `claims` naming something other than a CertAttribute; a
+            claim value that is not a string or number, or doesn't fit its attribute; sub over
+            64 characters without exclude_sub; or exclude_sub with no listed claim present in
+            the session.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
-          description: Certificate signing is not configured on this server.
+          description: No certificate_ca_params on this server.
 
-  /.well-known/certificate-jwks.json:
+  /.well-known/certify-ca/{realm_id}:
     get:
       tags: [Public]
-      summary: JSON Web Key Set for the certificate signing key
-      operationId: getCertificateJwks
+      summary: Certificate of a realm's /certify CA
+      operationId: getCertifyCa
       description: >
-        Separate JWKS document from /.well-known/jwks.json, for the key used to sign
-        certificates issued by POST /certify.
+        The realm's self-signed ECDSA P-384 CA certificate (CN=realm_id, CA:TRUE, pathlen 0),
+        PEM: the trust anchor to pin for certificates of this realm. Its key is derived from
+        the server's master key and the realm ID, so it is the same on every call, restart
+        and replica.
+      parameters:
+        - $ref: '#/components/parameters/realmId'
       responses:
         '200':
-          description: JWKS document containing the certificate signing public key.
+          description: PEM certificate of the realm CA.
           content:
-            application/json:
+            application/pem-certificate-chain:
               schema:
-                type: object
-                properties:
-                  keys:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        kty: {type: string}
-                        crv: {type: string}
-                        use: {type: string}
-                        alg: {type: string}
-                        kid: {type: string}
-                        x: {type: string}
-                        y: {type: string}
+                type: string
         '404':
-          description: Certificate signing is not configured on this server.
+          description: No such realm.
+        '500':
+          description: No certificate_ca_params on this server.
 
   /sessions:
-    post:
-      tags: [Sessions]
-      summary: Create or update a session (internal)
-      operationId: upsertSession
-      description: Internal server-to-server endpoint. Creates or replaces a session in the store.
-      security:
-        - cookieAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [session_id, realm, authenticated_client, session_value]
-              properties:
-                session_id:
-                  type: string
-                  format: uuid
-                  example: 550e8400-e29b-41d4-a716-446655440000
-                realm:
-                  $ref: '#/components/schemas/Realm'
-                authenticated_client:
-                  $ref: '#/components/schemas/AuthenticatedClientScheme'
-                session_value:
-                  type: string
-                  example: eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig
-      responses:
-        '204':
-          $ref: '#/components/responses/NoContent'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-
     delete:
       tags: [Sessions]
       summary: Delete sessions by ID (explicit logout)
+      description: |
+        Deletes the listed sessions that are the caller's own or belong to a realm the caller
+        administers. Other IDs, unknown or not the caller's to delete, are ignored alike.
       operationId: deleteSessions
       security:
         - cookieAuth: []
@@ -1519,7 +1529,7 @@ paths:
   /sessions/expired:
     delete:
       tags: [Sessions]
-      summary: Purge all expired sessions
+      summary: Purge all expired sessions (super admin only)
       operationId: deleteExpiredSessions
       security:
         - cookieAuth: []
@@ -1528,12 +1538,18 @@ paths:
           $ref: '#/components/responses/NoContent'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
   /sessions/{session_id}:
     get:
       tags: [Sessions]
       summary: Retrieve session data by ID
-      description: Returns null (HTTP 200, not 404) when the session does not exist or has expired.
+      description: |
+        Callers see their own sessions (same realm and username), and those of any realm they
+        administer. Returns null (HTTP 200, not 404) when the session does not exist, has
+        expired, or is not one the caller may see. `session_id` is the SHA-256 (hex) of the
+        `_ea_` cookie value.
       operationId: getSessionById
       parameters:
         - $ref: '#/components/parameters/sessionId'
@@ -1546,17 +1562,16 @@ paths:
             application/json:
               schema:
                 oneOf:
-                  - $ref: '#/components/schemas/SessionData'
+                  - $ref: '#/components/schemas/SessionInfo'
                   - type: 'null'
               examples:
                 found:
                   summary: Session found
                   value:
-                    session_id: 550e8400-e29b-41d4-a716-446655440000
+                    session_id: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
                     realm_id: my-service
                     username: alice
                     auth_scheme: up
-                    cookie_string: eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig
                     max_age_seconds: 3600
                     max_stale_age_seconds: 1800
                     created_at: 1744996400
@@ -1569,6 +1584,10 @@ paths:
     post:
       tags: [Sessions]
       summary: Retrieve session data and optionally perform bulk logout
+      description: |
+        Same visibility as `GET`. A `sessions_action` also needs the listed
+        `authenticated_clients` to be the caller itself, unless the caller administers the
+        session's realm.
       operationId: getSession
       parameters:
         - $ref: '#/components/parameters/sessionId'
@@ -1607,10 +1626,12 @@ paths:
             application/json:
               schema:
                 oneOf:
-                  - $ref: '#/components/schemas/SessionData'
+                  - $ref: '#/components/schemas/SessionInfo'
                   - type: 'null'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -1618,6 +1639,9 @@ paths:
     post:
       tags: [Sessions]
       summary: Get all session IDs for a set of clients in a realm
+      description: |
+        Admins of the realm may list any client's sessions. Everybody else may only list their
+        own (same realm, same username, any auth scheme).
       operationId: getSessionsForClients
       parameters:
         - $ref: '#/components/parameters/realmId'
@@ -1643,11 +1667,16 @@ paths:
                 $ref: '#/components/schemas/GetSessionsForClientsResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
   /sessions/realms/{realm_id}:
     delete:
       tags: [Sessions]
       summary: Revoke all sessions for a realm (administrative bulk logout)
+      description: |
+        Admins of the realm only: a realm admin for its own realms; the super admin for `_` and
+        for realms that have no admin of their own yet.
       operationId: deleteSessionsForRealm
       parameters:
         - $ref: '#/components/parameters/realmId'
@@ -1763,6 +1792,9 @@ paths:
         own yet (bootstrap). Once the realm has been claimed by an admin,
         only that realm's own admin(s) may update its config — the super
         admin is forbidden, even though it can still `GET`/`DELETE` the realm.
+
+        The admin realm `_` cannot allow expired passwords: setting
+        `username_password_params.allow_expired_passwords` to `true` on it answers 400.
       operationId: updateRealm
       parameters:
         - $ref: '#/components/parameters/realmId'
@@ -1818,9 +1850,10 @@ paths:
       tags: [Realms]
       summary: List all userpass credentials across all realms (super admin only)
       description: |
-        The result is filtered: entries in a realm the requester can no
-        longer manage (claimed by another realm's admin) are omitted, even
-        though the endpoint itself is gated to super admins.
+        The result is filtered by the `_` login rule: a login of the admin realm is listed only
+        if the requester manages every admin record using it (so a super admin does not see the
+        logins of the admins of a claimed realm), and entries of other realms only if the
+        requester can still manage that realm. Password hashes are never returned.
       operationId: listAllUserpass
       security:
         - cookieAuth: []
@@ -1853,6 +1886,9 @@ paths:
         only for realms that have no admin of their own yet — once a realm is
         claimed, only that realm's own admin(s) may add more. An admin with an
         empty realms list (unaffiliated) may only be created by a super admin.
+        A `userpass` is accepted only for a login the requester manages (403) and that no other
+        admin is linked to (409); a `jwt`, `fido2` or `client_certificate` already used by another
+        admin is refused the same way. 2FA fields in the body are ignored.
       operationId: createAdmin
       security:
         - cookieAuth: []
@@ -1870,7 +1906,6 @@ paths:
               fido2:
               digital_credentials:
               client_certificate:
-              totp_enabled: false
       responses:
         '201':
           description: Created admin.
@@ -1887,11 +1922,11 @@ paths:
 
     get:
       tags: [Admins]
-      summary: List all admins (super admin only)
+      summary: List admins
       description: |
-        The result is filtered: admins scoped to a realm the requester can no
-        longer manage (claimed by that realm's own admin) are omitted, even
-        though the endpoint itself is gated to super admins.
+        A super admin sees every admin, including those of claimed realms, to be able to
+        contact them; it still cannot change them. A realm admin sees the admins whose realms
+        it all administers (itself included), i.e. those it can read with `GET /admins/{admin_id}`.
       operationId: listAdmins
       security:
         - cookieAuth: []
@@ -1906,19 +1941,14 @@ paths:
                   $ref: '#/components/schemas/Admin'
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
 
   /admins/{admin_id}:
     get:
       tags: [Admins]
       summary: Get an admin by ID
       description: |
-        Subject to the exclusive-ownership rule: the requester must administer
-        every realm the target belongs to. For a super admin this only holds
-        while none of those realms has been claimed by another admin (an
-        unaffiliated target with an empty realms list is the only case where
-        a super admin can still reach it unconditionally). See
+        Any super admin may read any admin, including those of claimed realms. A realm admin
+        must administer every realm the target belongs to (exclusive-ownership rule). See
         `authorization_and_administration.md`.
       operationId: getAdmin
       parameters:
@@ -1947,7 +1977,9 @@ paths:
         Both the current and the incoming realms lists are subject to the exclusive-ownership
         rule (prevents privilege escalation via a crafted body). This applies to super admins
         too: for a non-empty realms list, a super admin qualifies only while every realm in it
-        is unclaimed — see `authorization_and_administration.md`.
+        is unclaimed — see `authorization_and_administration.md`. A changed `userpass`, `jwt`,
+        `fido2` or `client_certificate` follows the same rule as on create. 2FA fields in the body
+        are ignored; the stored 2FA is kept.
       operationId: updateAdmin
       parameters:
         - $ref: '#/components/parameters/adminId'
@@ -2008,6 +2040,10 @@ paths:
         requester administers. This prevents a realm admin from unilaterally
         handing their realm to an admin who also serves a foreign realm they
         don't control. A no-op if the admin is already a member.
+
+        Only this membership is written, so calls that change the memberships of
+        one admin concurrently all take effect. The response is the admin as
+        stored after the change, including such concurrent changes.
       operationId: addAdminToRealm
       parameters:
         - $ref: '#/components/parameters/adminId'
@@ -2027,6 +2063,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: The admin or the realm was deleted while the request ran.
 
     delete:
       tags: [Admins]
@@ -2037,6 +2075,7 @@ paths:
         also be one the requester already exclusively owns: every realm it
         currently belongs to must itself be one the requester administers
         (same rule as addAdminToRealm). A no-op if the admin is not a member.
+        Only this membership is deleted (see addAdminToRealm).
       operationId: removeAdminFromRealm
       parameters:
         - $ref: '#/components/parameters/adminId'
@@ -2056,6 +2095,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: The admin or the realm was deleted while the request ran.
 
   /realms/{realm_id}/userpass:
     post:
@@ -2085,6 +2126,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserPass'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -2210,6 +2253,8 @@ paths:
       description: |
         Returns a secret and otpauth:// URL for QR code display.
         The secret is NOT stored until verify is called successfully.
+        Only for admin logins, in realm `_` (400 in any other realm); the caller must manage
+        the login (403 otherwise).
       operationId: totpGenerate
       parameters:
         - $ref: '#/components/parameters/realmId'
@@ -2234,6 +2279,12 @@ paths:
               example:
                 secret_base32: JBSWY3DPEHPK3PXP
                 otpauth_url: otpauth://totp/My%20Application:alice?secret=JBSWY3DPEHPK3PXP&issuer=My%20Application&algorithm=SHA1&digits=6&period=30
+        '400':
+          description: 2FA is only available for admin logins, in realm `_`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -2242,10 +2293,13 @@ paths:
   /realms/{realm_id}/totp/verify:
     post:
       tags: [TOTP]
-      summary: Verify a TOTP code and enable TOTP for the user
+      summary: Verify a TOTP code and enable TOTP for an admin login
       description: |
-        Verifies the code against the provided secret. If valid, stores the secret and enables TOTP.
-        Call this after generate once the user has scanned the QR code.
+        Verifies the code against the provided secret. If valid, stores the secret on the admin
+        record using the login and enables TOTP.
+        Call this after generate once the user has scanned the QR code. Only in realm `_`
+        (400 elsewhere, or when no admin uses the login); the caller must manage the login (403
+        otherwise).
       operationId: totpVerify
       parameters:
         - $ref: '#/components/parameters/realmId'
@@ -2266,7 +2320,7 @@ paths:
         '200':
           description: TOTP enabled. Empty body.
         '400':
-          description: Invalid TOTP token.
+          description: Invalid TOTP token, or 2FA is not available here (not realm `_`, or no admin uses the login).
           content:
             application/json:
               schema:
@@ -2279,8 +2333,11 @@ paths:
   /realms/{realm_id}/totp/{username}:
     delete:
       tags: [TOTP]
-      summary: Disable TOTP for a user
-      description: Removes the stored secret and sets totp_enabled = false.
+      summary: Disable TOTP for an admin login
+      description: |
+        Removes the stored secret and sets totp_enabled = false on the admin record using the
+        login. Only in realm `_` (400 elsewhere); the caller must manage the login (403
+        otherwise).
       operationId: totpDisable
       parameters:
         - $ref: '#/components/parameters/realmId'
@@ -2299,7 +2356,7 @@ paths:
 
   # ── App Token ────────────────────────────────────────────────────────────
 
-  /auth/token/lookup-self:
+  /v1/auth/token/lookup-self:
     get:
       tags: [App Token]
       summary: Look up current token
@@ -2328,7 +2385,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
-  /auth/token/renew-self:
+  /v1/auth/token/renew-self:
     post:
       tags: [App Token]
       summary: Renew current token
@@ -2349,7 +2406,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
-  /auth/token/revoke-self:
+  /v1/auth/token/revoke-self:
     post:
       tags: [App Token]
       summary: Revoke current token
@@ -2365,7 +2422,7 @@ paths:
 
   # ── AppRole ──────────────────────────────────────────────────────────
 
-  /auth/approle/login:
+  /v1/auth/approle/login:
     post:
       tags: [AppRole]
       summary: Login with AppRole credentials
@@ -2401,6 +2458,56 @@ paths:
                     role_name: spire-server
         '403':
           description: Invalid role_id or secret_id.
+
+  /v1/auth/userpass/login/{username}:
+    parameters:
+      - name: username
+        in: path
+        required: true
+        schema:
+          type: string
+        description: Userpass account of the realm named by `vault_userpass_realm`.
+    post:
+      tags: [AppRole]
+      summary: Login with userpass credentials (Vault-compatible)
+      description: |
+        `bao login -method=userpass`. Exchanges the password of a userpass account of the
+        realm configured by `vault_userpass_realm` for an app token whose `policies` are the
+        account's roles and whose lifetime is the realm's `session_max_age_seconds`.
+        `PUT` is accepted as well. The token's `entity_id` is `userpass:<realm>:<username>`.
+        When `vault_userpass_realm` is unset the endpoint refuses every login (`403`).
+        Accounts that must change their password, or that have TOTP enabled, are refused.
+        Rate limited per IP like `/login`, and throttled per account after repeated failures
+        (`429` with `Retry-After`). No authentication required.
+      operationId: vaultUserpassLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VaultUserpassLoginRequest'
+            example:
+              password: alice-password
+      responses:
+        '200':
+          description: Token issued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppAuthResponse'
+              example:
+                auth:
+                  client_token: hvs.AAAAAQKlNmEz...
+                  renewable: true
+                  lease_duration: 3600
+                  policies: [User]
+                  metadata:
+                    username: alice
+                    realm: kv-users
+        '403':
+          description: Invalid username or password, feature disabled, password change required or TOTP enabled.
+        '429':
+          description: Per-IP rate limit exceeded, or the account is throttled after repeated failed logins.
 
   /auth/approle/role/{name}:
     post:
@@ -2610,7 +2717,7 @@ paths:
 
   # ── Kubernetes Auth ───────────────────────────────────────────────────────
 
-  /auth/kubernetes/login:
+  /v1/auth/kubernetes/login:
     post:
       tags: [Kubernetes Auth]
       summary: Login with a Kubernetes service-account JWT

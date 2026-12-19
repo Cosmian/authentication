@@ -77,6 +77,10 @@ async function mockCommon(page: Page, realms: typeof superAdminRealms): Promise<
         (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(realms) }),
     );
     await page.route(
+        (url) => url.pathname === "/admins",
+        (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([]) }),
+    );
+    await page.route(
         (url) => url.pathname === "/public/version",
         (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ version: "test" }) }),
     );
@@ -153,7 +157,7 @@ async function mockK8s(page: Page, initial: Record<string, K8sRoleConfig>): Prom
 async function mockToken(page: Page, valid: boolean): Promise<void> {
     let renewed = false;
     await page.route(
-        (url) => url.pathname.startsWith("/auth/token/"),
+        (url) => url.pathname.startsWith("/v1/auth/token/"),
         (route) => {
             const { pathname } = new URL(route.request().url());
             const hasToken = Boolean(route.request().headers()["x-vault-token"]);

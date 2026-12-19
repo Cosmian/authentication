@@ -25,16 +25,24 @@ jobs:
         with:
           submodules: recursive
 
+      # Pinned: cargo-deny 0.22 needs rustc 1.95, the toolchain here is 1.94.1 (rust-toolchain.toml).
       - name: Install cargo-deny
-        run: cargo install --locked cargo-deny
+        run: cargo install --locked cargo-deny --version 0.21.0
 
       - name: Run cargo-deny check
         run: cargo deny --log-level warn --all-features check
 
   cargo-machete:
     uses: Cosmian/reusable_workflows/.github/workflows/cargo-machete.yml@develop
-    with:
-      toolchain: ${{ inputs.toolchain }}
+
+  release-tests:
+    name: Release scripts tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Run release metadata tests
+        run: python3 -m unittest discover -s tests -p release_test.py
 
   cargo-clippy:
     name: Cargo test - ${{ matrix.runner }}

@@ -69,6 +69,9 @@ server_ca_chain    = "ca.cert.pem"
 [database_params]
 backend        = "sqlite"
 connection_url = "sqlite://auth_verifier.db"
+
+[bootstrap_admin]
+password_env = "AUTH_BOOTSTRAP_ADMIN_PASSWORD"   # at least 12 characters
 ```
 
 See [server_configuration.md](server_configuration.md) for the full configuration reference.
@@ -77,13 +80,14 @@ See [server_configuration.md](server_configuration.md) for the full configuratio
 
 ## 4. Bootstrap the First Super Admin
 
-On the **first startup**, the server creates the super admin `admin` with the password `change_me` in the admin realm `_`:
+On the **first startup**, the server creates the super admin `admin` in the admin realm `_`, with the password given in `[bootstrap_admin]`:
 
 ```bash
+export AUTH_BOOTSTRAP_ADMIN_PASSWORD='<at least 12 characters>'
 ./target/release/auth_verifier auth_verifier.toml
 ```
 
-> **Security:** these credentials are well-known and the server does not force a change. Change the password right after the first start, as shown in [Installation](installation.md#5-bootstrap-the-first-administrator).
+> **Security:** there is no default password. Without `[bootstrap_admin]`, the server generates a random one, writes it **once** to its log and requires it to be changed at the first login, as shown in [Installation](installation.md#5-bootstrap-the-first-administrator).
 
 ---
 
@@ -102,7 +106,7 @@ curl --cacert ca.cert.pem https://localhost:8443/public/version
 ```bash
 curl --cacert ca.cert.pem \
      -X POST "https://localhost:8443/login?realm=_" \
-     -u "admin:change_me" \
+     -u "admin:$AUTH_BOOTSTRAP_ADMIN_PASSWORD" \
      -c cookies.txt \
      -v
 ```
@@ -180,7 +184,7 @@ curl --cacert ca.cert.pem \
 In your API server code, use the `auth_client` crate:
 
 ```rust
-use auth_client::{AuthClient, AuthClientScheme};
+use auth_client::{AuthClient, AuthClientScheme, SessionInfo};
 
 let client = AuthClient::new(
     "https://localhost:8443",
@@ -188,8 +192,16 @@ let client = AuthClient::new(
     AuthClientScheme::None,
 )?;
 
-// session_id is extracted from the incoming _ea_ cookie
-let session = client.get_session(session_id).await?;
+// the user's _ea_ cookie value, forwarded to the Authentication Verifier
+// (a caller only sees its own sessions); session_id = hex(sha256(cookie))
+let response = client
+    .get_raw_with_header(
+        &format!("/sessions/{session_id}"),
+        "Cookie",
+        &format!("_ea_={cookie_value}"),
+    )
+    .await?;
+let session: Option<SessionInfo> = response.json().await?;
 match session {
     None    => { /* session not found or expired — return 401 */ }
     Some(s) => println!("Request from {} in realm {}", s.username, s.realm_id),

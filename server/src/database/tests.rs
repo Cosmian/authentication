@@ -18,13 +18,15 @@
 // The tests will automatically skip PostgreSQL and MySQL if their environment variables aren't set,
 // so SQLite tests will always run without any setup required.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::database::{
-    APP_REALM_ADMIN_USERNAME, AppRole, AppSecretId, AppToken, Database, K8sRole, create_database,
-    hash_password_with_argon2,
+    APP_REALM_ADMIN_USERNAME, AppRole, AppSecretId, AppToken, AuthDbError, Database, K8sRole,
+    create_database, hash_password_with_argon2,
 };
 use crate::models::{ADMIN_REALM, Realm, UserPass};
+use crate::tests::helpers::test_admin;
 use crate::{DatabaseBackend, DatabaseParams, RealmAuthParams};
 
 // Helper to create test databases
@@ -133,26 +135,315 @@ fn test_userpass_creation() {
     assert!(!userpass.change_password);
 }
 
+/// Two admins can never share a `userpass` or a `jwt` login; admins without a login are free.
+#[tokio::test]
+async fn test_admin_logins_are_unique() {
+    use crate::tests::helpers::test_admin;
+
+    for (name, db) in get_all_test_databases().await {
+        println!("Testing unique admin logins on {name}");
+        let ids = ["unique_login_a", "unique_login_b", "unique_login_c"];
+        for id in ids {
+            db.delete_admin(id).await.expect("cleanup");
+        }
+
+        let mut first = test_admin(ids[0]);
+        first.userpass = Some("unique_login_user".to_string());
+        first.jwt = Some("unique_login_jwt".to_string());
+        db.create_admin(&first).await.expect("create first");
+
+        let mut same_userpass = test_admin(ids[1]);
+        same_userpass.userpass = first.userpass.clone();
+        let result = db.create_admin(&same_userpass).await;
+        assert!(
+            matches!(result, Err(AuthDbError::Conflict(_))),
+            "{name}: {result:?}"
+        );
+
+        let mut same_jwt = test_admin(ids[1]);
+        same_jwt.jwt = first.jwt.clone();
+        let result = db.create_admin(&same_jwt).await;
+        assert!(
+            matches!(result, Err(AuthDbError::Conflict(_))),
+            "{name}: {result:?}"
+        );
+
+        db.create_admin(&test_admin(ids[1]))
+            .await
+            .expect("no login");
+        db.create_admin(&test_admin(ids[2]))
+            .await
+            .expect("no login");
+
+        let mut stolen = test_admin(ids[1]);
+        stolen.userpass = first.userpass.clone();
+        let result = db.update_admin(&stolen).await;
+        assert!(
+            matches!(result, Err(AuthDbError::Conflict(_))),
+            "{name}: {result:?}"
+        );
+
+        for id in ids {
+            db.delete_admin(id).await.expect("cleanup");
+        }
+    }
+}
+
+/// A realm for the membership tests, created fresh (leftovers of an earlier run are removed).
+async fn fresh_realm(db: &Arc<dyn Database>, id: &str) {
+    db.delete_realm(id).await.expect("cleanup realm");
+    db.create_realm(&Realm {
+        id: id.to_string(),
+        auth_params: RealmAuthParams::default(),
+        session_max_age_seconds: 3600,
+        session_max_stale_age_seconds: 3600,
+        certificate_max_age_seconds: 365 * 24 * 3600,
+    })
+    .await
+    .expect("create realm");
+}
+
+fn sorted(mut realms: Vec<String>) -> Vec<String> {
+    realms.sort();
+    realms
+}
+
+/// Adding, removing and clearing a membership or the login touches nothing else of the admin,
+/// is idempotent, and reports a vanished admin or realm as a `Conflict`.
+#[tokio::test]
+async fn test_admin_membership_changes_are_independent() {
+    for (name, db) in get_all_test_databases().await {
+        let realms = ["member_a", "member_b", "member_c"];
+        for realm in realms {
+            fresh_realm(&db, realm).await;
+        }
+        db.delete_admin("member_admin").await.expect("cleanup");
+        let mut admin = test_admin("member_admin");
+        admin.realms = vec![realms[0].to_string()];
+        db.create_admin(&admin).await.expect("create");
+
+        db.add_admin_realm("member_admin", realms[1]).await.unwrap();
+        db.add_admin_realm("member_admin", realms[1])
+            .await
+            .expect("adding a member again is a no-op");
+        let read = db.get_admin("member_admin").await.unwrap().unwrap();
+        assert_eq!(sorted(read.realms), vec![realms[0], realms[1]], "{name}");
+
+        db.remove_admin_realm("member_admin", realms[0])
+            .await
+            .unwrap();
+        db.remove_admin_realm("member_admin", realms[2])
+            .await
+            .expect("removing a non-member is a no-op");
+        let read = db.get_admin("member_admin").await.unwrap().unwrap();
+        assert_eq!(read.realms, vec![realms[1]], "{name}");
+
+        let missing_realm = db.add_admin_realm("member_admin", "no_such_realm").await;
+        assert!(
+            matches!(missing_realm, Err(AuthDbError::Conflict(_))),
+            "{name}: {missing_realm:?}"
+        );
+        let missing_admin = db.add_admin_realm("no_such_admin", realms[0]).await;
+        assert!(
+            matches!(missing_admin, Err(AuthDbError::Conflict(_))),
+            "{name}: {missing_admin:?}"
+        );
+
+        // The login is set and cleared without touching the memberships; a login another
+        // admin uses is refused.
+        db.set_admin_userpass("member_admin", Some("member_login"))
+            .await
+            .unwrap();
+        let read = db.get_admin("member_admin").await.unwrap().unwrap();
+        assert_eq!(read.userpass.as_deref(), Some("member_login"), "{name}");
+        assert_eq!(read.realms, vec![realms[1]], "{name}");
+        db.delete_admin("member_other").await.expect("cleanup");
+        db.create_admin(&test_admin("member_other")).await.unwrap();
+        let taken = db
+            .set_admin_userpass("member_other", Some("member_login"))
+            .await;
+        assert!(
+            matches!(taken, Err(AuthDbError::Conflict(_))),
+            "{name}: {taken:?}"
+        );
+        db.set_admin_userpass("member_admin", None).await.unwrap();
+        let read = db.get_admin("member_admin").await.unwrap().unwrap();
+        assert_eq!(read.userpass, None, "{name}");
+        assert_eq!(read.realms, vec![realms[1]], "{name}");
+
+        db.delete_admin("member_admin").await.expect("cleanup");
+        db.delete_admin("member_other").await.expect("cleanup");
+        for realm in realms {
+            db.delete_realm(realm).await.expect("cleanup realm");
+        }
+    }
+}
+
+/// Concurrent membership changes of one admin, each on its own realm, all take effect: none
+/// undoes another, and the admin never appears without realms while others are changed.
+#[tokio::test]
+async fn test_concurrent_membership_changes_are_not_lost() {
+    for (name, db) in get_all_test_databases().await {
+        let kept: Vec<String> = (0..4).map(|i| format!("conc_kept_{i}")).collect();
+        let dropped: Vec<String> = (0..4).map(|i| format!("conc_drop_{i}")).collect();
+        let added: Vec<String> = (0..4).map(|i| format!("conc_add_{i}")).collect();
+        for realm in kept.iter().chain(&dropped).chain(&added) {
+            fresh_realm(&db, realm).await;
+        }
+        db.delete_admin("conc_admin").await.expect("cleanup");
+        let mut admin = test_admin("conc_admin");
+        admin.realms = kept.iter().chain(&dropped).cloned().collect();
+        db.create_admin(&admin).await.expect("create");
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for realm in &dropped {
+            let (db, realm) = (Arc::clone(&db), realm.clone());
+            tasks.spawn(async move { db.remove_admin_realm("conc_admin", &realm).await });
+        }
+        for realm in &added {
+            let (db, realm) = (Arc::clone(&db), realm.clone());
+            tasks.spawn(async move { db.add_admin_realm("conc_admin", &realm).await });
+        }
+        // A reader checking that the kept realms never disappear, not even briefly.
+        let reader = {
+            let (db, kept) = (Arc::clone(&db), kept.clone());
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    let read = db.get_admin("conc_admin").await.unwrap().unwrap();
+                    assert!(kept.iter().all(|r| read.realms.contains(r)));
+                }
+            })
+        };
+        while let Some(joined) = tasks.join_next().await {
+            joined.expect("task panicked").expect("membership change");
+        }
+        reader.await.expect("the kept realms were never lost");
+
+        let read = db.get_admin("conc_admin").await.unwrap().unwrap();
+        let expected = sorted(kept.iter().chain(&added).cloned().collect());
+        assert_eq!(sorted(read.realms), expected, "{name}");
+
+        db.delete_admin("conc_admin").await.expect("cleanup");
+        for realm in kept.iter().chain(&dropped).chain(&added) {
+            db.delete_realm(realm).await.expect("cleanup realm");
+        }
+    }
+}
+
+/// `update_admin` replaces the memberships atomically: a reader never sees the admin without
+/// realms while another writer rewrites the list, and a list that names a realm deleted in
+/// the meantime fails as a whole instead of leaving a truncated list.
+#[tokio::test]
+async fn test_update_admin_is_atomic() {
+    for (name, db) in get_all_test_databases().await {
+        let realms = ["atomic_a", "atomic_b", "atomic_c"];
+        for realm in realms {
+            fresh_realm(&db, realm).await;
+        }
+        db.delete_admin("atomic_admin").await.expect("cleanup");
+        let mut admin = test_admin("atomic_admin");
+        admin.realms = realms.iter().map(ToString::to_string).collect();
+        db.create_admin(&admin).await.expect("create");
+
+        let writer = {
+            let (db, admin) = (Arc::clone(&db), admin.clone());
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    db.update_admin(&admin).await.expect("update");
+                }
+            })
+        };
+        for _ in 0..100 {
+            let read = db.get_admin("atomic_admin").await.unwrap().unwrap();
+            assert_eq!(read.realms.len(), realms.len(), "{name}: {:?}", read.realms);
+        }
+        writer.await.expect("writer");
+
+        // The last realm of the list was deleted since it was read: nothing is changed.
+        db.delete_realm("atomic_c").await.expect("delete realm");
+        let mut stale = admin.clone();
+        stale.realms = vec!["atomic_a".to_string(), "atomic_c".to_string()];
+        let result = db.update_admin(&stale).await;
+        assert!(
+            matches!(result, Err(AuthDbError::Conflict(_))),
+            "{name}: {result:?}"
+        );
+        let read = db.get_admin("atomic_admin").await.unwrap().unwrap();
+        assert_eq!(
+            sorted(read.realms),
+            vec!["atomic_a", "atomic_b"],
+            "{name}: a failed update must leave the memberships as they were"
+        );
+
+        db.delete_admin("atomic_admin").await.expect("cleanup");
+        for realm in realms {
+            db.delete_realm(realm).await.expect("cleanup realm");
+        }
+    }
+}
+
+/// An admin with every optional field set reads back unchanged, through `get` and `list`.
+#[tokio::test]
+async fn test_admin_round_trip() {
+    use crate::tests::helpers::test_admin;
+
+    for (name, db) in get_all_test_databases().await {
+        let mut admin = test_admin("round_trip_admin");
+        db.delete_admin(&admin.id).await.expect("cleanup");
+        admin.realms = vec![ADMIN_REALM.to_string()];
+        admin.userpass = Some("round_trip_user".to_string());
+        admin.jwt = Some("round_trip_jwt".to_string());
+        admin.digital_credentials = Some(HashMap::from([(
+            "issuer".to_string(),
+            "https://issuer.example".to_string(),
+        )]));
+        db.create_admin(&admin).await.expect("create");
+
+        let listed = db.list_admins().await.expect("list");
+        for read in [
+            db.get_admin(&admin.id).await.expect("get"),
+            listed.into_iter().find(|a| a.id == admin.id),
+        ] {
+            let read = read.unwrap_or_else(|| panic!("{name}: admin not found"));
+            assert_eq!(read.realms, admin.realms, "{name}");
+            assert_eq!(read.userpass, admin.userpass, "{name}");
+            assert_eq!(read.jwt, admin.jwt, "{name}");
+            assert_eq!(
+                read.digital_credentials, admin.digital_credentials,
+                "{name}"
+            );
+        }
+        db.delete_admin(&admin.id).await.expect("cleanup");
+    }
+}
+
 #[tokio::test]
 async fn test_database_init() {
     for (name, db) in get_all_test_databases().await {
         println!("Testing {name} database initialization");
 
-        // The should be the application realm ADMIN_REALM and the 'APP_REALM_ADMIN_USERNAME' user
+        // There should be the admin realm, which enforces password changes and holds no user
+        // yet: the super admin is created at startup from the `bootstrap_admin` settings.
         let realm = db
             .get_realm(ADMIN_REALM)
             .await
             .expect("Failed to get realm")
             .expect("Application realm not found");
         assert_eq!(realm.id, ADMIN_REALM);
-
-        // Further checks can be added for the 'APP_REALM_ADMIN_USERNAME' userpass entry
-        let user = db
-            .get_userpass(ADMIN_REALM, APP_REALM_ADMIN_USERNAME)
-            .await
-            .expect("Failed to get userpass")
-            .unwrap_or_else(|| panic!("{APP_REALM_ADMIN_USERNAME} user not found"));
-        assert_eq!(user.username, APP_REALM_ADMIN_USERNAME);
+        assert!(
+            !realm
+                .auth_params
+                .username_password_params
+                .expect("userpass is enabled on the admin realm")
+                .allow_expired_passwords
+        );
+        assert!(
+            db.get_userpass(ADMIN_REALM, APP_REALM_ADMIN_USERNAME)
+                .await
+                .expect("Failed to get userpass")
+                .is_none(),
+            "{name}: no default credential may be seeded"
+        );
     }
 }
 
@@ -187,6 +478,28 @@ async fn test_realm_crud() {
         db.delete_realm(&realm.id)
             .await
             .expect("Failed to delete realm");
+    }
+}
+
+/// Every backend's CHECK constraint refuses a realm ID with a character outside
+/// `[a-zA-Z0-9_-]` anywhere in it, not only in first position.
+#[tokio::test]
+async fn test_realm_id_check_covers_every_character() {
+    for (name, db) in get_all_test_databases().await {
+        for refused in ["", "a/b", "tenant#production", "a b", "a.b", "a%2Fb", "é"] {
+            let realm = Realm {
+                id: refused.to_string(),
+                auth_params: RealmAuthParams::default(),
+                session_max_age_seconds: 3600,
+                session_max_stale_age_seconds: 3600,
+                certificate_max_age_seconds: 365 * 24 * 3600,
+            };
+            let result = db.create_realm(&realm).await;
+            assert!(
+                matches!(result, Err(AuthDbError::Sql(_))),
+                "{name}: realm ID '{refused}' was not refused: {result:?}"
+            );
+        }
     }
 }
 
@@ -720,4 +1033,56 @@ async fn test_k8s_role_upsert() {
 
         db.delete_k8s_role("k8s-upsert-role").await.ok();
     }
+}
+
+/// A one-connection SQLite database with the seed that `init` created removed (the realm
+/// delete cascades to its userpass), so `initialize_db` has everything to create. One
+/// connection queues every concurrent caller's existence check before any insert, so all
+/// of them reliably see the empty database.
+async fn create_unseeded_sqlite_db() -> Arc<dyn Database> {
+    let db = create_database(&DatabaseParams {
+        backend: DatabaseBackend::SQLite,
+        connection_url: "sqlite::memory:".to_string(),
+        max_connections: 1,
+        min_connections: 1,
+        connect_timeout_secs: 30,
+        idle_timeout_secs: 300,
+        auto_init_schema: true,
+    })
+    .await
+    .expect("Failed to create SQLite database");
+    db.delete_realm(ADMIN_REALM).await.expect("delete realm");
+    db.delete_admin(APP_REALM_ADMIN_USERNAME)
+        .await
+        .expect("delete admin");
+    db
+}
+
+/// Replicas starting together all run `initialize_db` on an empty database: each one sees
+/// the admin realm missing, and the losers of the insert race get `Conflict`. That means the
+/// row exists, so every call must still succeed. The super admin is not created here (see
+/// `server::bootstrap_admin`): no default credential may appear.
+#[tokio::test]
+async fn test_initialize_db_concurrent_calls_all_succeed() {
+    let db = create_unseeded_sqlite_db().await;
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let db = Arc::clone(&db);
+        tasks.spawn(async move { db.initialize_db().await });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        joined
+            .expect("task panicked")
+            .expect("concurrent initialize_db must succeed");
+    }
+
+    assert!(db.get_realm(ADMIN_REALM).await.unwrap().is_some());
+    assert!(
+        db.get_userpass(ADMIN_REALM, APP_REALM_ADMIN_USERNAME)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.list_admins().await.unwrap().is_empty());
 }

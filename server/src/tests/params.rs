@@ -1,15 +1,29 @@
-use std::{net::TcpListener, path::PathBuf};
+use std::{
+    net::TcpListener,
+    path::PathBuf,
+    sync::atomic::{AtomicU16, Ordering},
+};
 
 use crate::{
     AuthError, AuthResult,
     server::parameters::{
-        CertificateJwtParams, DatabaseBackend, DatabaseParams, ServerParams, TlsParams,
+        BootstrapAdminParams, CertificateCaParams, DatabaseBackend, DatabaseParams, ServerParams,
+        TlsParams,
     },
 };
 
-/// Allocates a free TCP port on `127.0.0.1` by asking the OS for an ephemeral
-/// port (`bind(":0")`), reading back the assigned port, and immediately releasing
-/// the listener.  The server is then bound to this port by actix-web.
+/// Password of the super admin `admin` of the test servers.
+pub const TEST_BOOTSTRAP_ADMIN_PASSWORD: &str = "test-bootstrap-password";
+
+/// Test server ports. The range sits below the Linux (32768–60999) and macOS
+/// (49152–65535) ephemeral ranges, so neither `bind(":0")` nor the source port of
+/// a client connection can take a port between its allocation and the server bind.
+const FIRST_TEST_PORT: u16 = 20_000;
+const LAST_TEST_PORT: u16 = 32_000;
+static NEXT_TEST_PORT: AtomicU16 = AtomicU16::new(FIRST_TEST_PORT);
+
+/// Allocates a unique TCP port on `127.0.0.1` for one test server: each call takes
+/// the next port of the counter, and ports another process already holds are skipped.
 ///
 /// Using `127.0.0.1` (IPv4 only) instead of `localhost` avoids the dual-stack
 /// ambiguity where `localhost` may resolve to `::1` on some systems, causing the
@@ -18,15 +32,18 @@ use crate::{
 /// The test TLS certificate carries `IP Address:127.0.0.1` as its SAN, so
 /// connecting to `https://127.0.0.1:<port>` will pass certificate verification.
 fn get_free_port() -> AuthResult<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| AuthError::Unexpected(format!("failed to allocate a free test port: {e}")))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| AuthError::Unexpected(format!("failed to read ephemeral port: {e}")))?
-        .port();
-    // Dropping `listener` releases the port; the OS will not immediately reassign
-    // it to another connection, so the TOCTOU window is negligible in test contexts.
-    Ok(port)
+    loop {
+        let port = NEXT_TEST_PORT.fetch_add(1, Ordering::Relaxed);
+        if port > LAST_TEST_PORT {
+            return Err(AuthError::Unexpected(format!(
+                "no free test port left in {FIRST_TEST_PORT}..={LAST_TEST_PORT}"
+            )));
+        }
+        // Skip ports already bound by another process on the runner.
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
 }
 
 fn certificates_dir() -> AuthResult<PathBuf> {
@@ -77,7 +94,7 @@ pub fn get_default_server_params() -> AuthResult<ServerParams> {
         proxy_params: None,
         // Use TLS keys for JWT by default in tests
         session_jwt_params: None,
-        certificate_jwt_params: None,
+        certificate_ca_params: None,
         saml_sp_params: None,
         sessions_store_params: None,
         stale_session_collector_config: None,
@@ -88,25 +105,29 @@ pub fn get_default_server_params() -> AuthResult<ServerParams> {
         allowed_origins: Vec::new(),
         login_rate_limit_per_second: 5,
         login_rate_limit_burst: 10,
+        vault_userpass_realm: None,
+        trusted_proxies: Vec::new(),
+        login_account_max_failures: 5,
+        login_account_backoff_max_seconds: 900,
+        bootstrap_admin: Some(BootstrapAdminParams {
+            password: Some(TEST_BOOTSTRAP_ADMIN_PASSWORD.to_owned()),
+            password_env: None,
+        }),
+        // The test servers use the public fixtures of `src/tests/certificates`.
+        insecure_allow_test_keys: true,
     };
 
     Ok(server_params)
 }
 
-/// Same as [`get_default_server_params`] but with `certificate_jwt_params` configured, using
-/// the `auth.user1` EC keypair fixture — deliberately a *different* key from
-/// `auth.server.{key,cert}.pem` (used for the session JWT via `tls_params`), so tests can
-/// verify that certificates and session tokens are cryptographically isolated.
+/// Same as [`get_default_server_params`] but with `certificate_ca_params` configured, using the
+/// dedicated `certify-master` key fixture (distinct from the TLS and session JWT keys).
 pub fn get_default_server_params_with_certify() -> AuthResult<ServerParams> {
     let certificates_dir = certificates_dir()?;
     let mut server_params = get_default_server_params()?;
-    server_params.certificate_jwt_params = Some(CertificateJwtParams {
-        cert_ec_private_key: certificates_dir
-            .join("auth.user1.key.pem")
-            .to_string_lossy()
-            .to_string(),
-        cert_ec_public_key: certificates_dir
-            .join("auth.user1.cert.pem")
+    server_params.certificate_ca_params = Some(CertificateCaParams {
+        master_key: certificates_dir
+            .join("certify-master.key.pem")
             .to_string_lossy()
             .to_string(),
     });
@@ -114,7 +135,10 @@ pub fn get_default_server_params_with_certify() -> AuthResult<ServerParams> {
 }
 
 mod tests {
-    use crate::{AuthResult, server::parameters::ServerParams, tests::get_default_server_params};
+    use crate::{
+        AuthResult, certify::CertifyCa, server::parameters::ServerParams,
+        tests::get_default_server_params,
+    };
     use jsonwebtoken::AlgorithmFamily;
 
     #[test]
@@ -131,15 +155,14 @@ mod tests {
     }
 
     /// Guards against `auth_verifier.dev.toml` drifting out of sync with `ServerParams`:
-    /// it must parse, and its `certificate_jwt_params` keys must actually load — this is
+    /// it must parse, and its `certificate_ca_params` master key must actually load — this is
     /// the config new contributors copy first when trying out `/certify` locally.
     ///
-    /// Resolves the TOML's repo-root-relative key paths manually and loads them directly
-    /// (rather than calling `ServerParams::get_certificate_*_key`, which resolves paths
-    /// against the process's current working directory — mutating that process-wide for a
-    /// single test would risk flakiness under parallel test execution).
+    /// Resolves the TOML's repo-root-relative paths against the repo root rather than the
+    /// process's current working directory, which a single test must not mutate (tests run in
+    /// parallel).
     #[test]
-    fn test_dev_toml_certificate_jwt_params_loads() -> AuthResult<()> {
+    fn test_dev_toml_certificate_ca_params_loads() -> AuthResult<()> {
         // Paths in the TOML are relative to the repo root (documented invocation:
         // `cargo run -p auth_verifier -- server/auth_verifier.dev.toml` from `authentication/`).
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -151,19 +174,11 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to read {toml_path:?}: {e}"));
         let params: ServerParams =
             toml::from_str(&raw).unwrap_or_else(|e| panic!("failed to parse {toml_path:?}: {e}"));
-        let cert_params = params
-            .certificate_jwt_params
-            .expect("auth_verifier.dev.toml should configure [certificate_jwt_params]");
+        let ca_params = params
+            .certificate_ca_params
+            .expect("auth_verifier.dev.toml should configure [certificate_ca_params]");
 
-        let private_pem = std::fs::read_to_string(repo_root.join(&cert_params.cert_ec_private_key))
-            .unwrap_or_else(|e| panic!("failed to read cert_ec_private_key: {e}"));
-        let public_pem = std::fs::read_to_string(repo_root.join(&cert_params.cert_ec_public_key))
-            .unwrap_or_else(|e| panic!("failed to read cert_ec_public_key: {e}"));
-
-        jsonwebtoken::EncodingKey::from_ec_pem(private_pem.as_bytes())
-            .expect("cert_ec_private_key should be a valid EC private key PEM");
-        jsonwebtoken::DecodingKey::from_ec_pem(public_pem.as_bytes())
-            .expect("cert_ec_public_key should be a valid EC public key/certificate PEM");
+        CertifyCa::from_file(&repo_root.join(&ca_params.master_key).to_string_lossy())?;
         Ok(())
     }
 }

@@ -8,13 +8,17 @@
 #
 # On first start the DB is initialized automatically with:
 #   - Admin realm ("_") with username/password authentication enabled
-#   - Super-admin account: username "admin", password "change_me"
+#   - Super-admin account: username "admin", password from [bootstrap_admin] below
 #
 # Login at: http://localhost:8080/admin-ui
 # =============================================================================
 
 host_name = "127.0.0.1"
 host_port = 8443
+
+# The TLS and JWT keys below are the public test fixtures of the source tree: the server
+# refuses them unless this is set. NEVER set it outside local development.
+insecure_allow_test_keys = true
 
 # ---------------------------------------------------------------------------
 # Admin UI — serves the pre-built admin UI at /admin-ui.
@@ -45,12 +49,11 @@ jwt_ec_public_key = "server/src/tests/certificates/ec/auth.server.cert.pem"
 # Certificate signing key for POST /certify — deliberately a *different* EC
 # keypair from [session_jwt_params]/[tls_params] above, so certificates can
 # never be presented back as a session cookie/token. Optional: without this
-# section, /certify returns 500 and /.well-known/certificate-jwks.json
-# returns 404, but the rest of the server is unaffected.
+# section, /certify and /.well-known/certify-ca/{realm_id} return 500, but
+# the rest of the server is unaffected.
 # ---------------------------------------------------------------------------
-[certificate_jwt_params]
-cert_ec_private_key = "server/src/tests/certificates/ec/auth.user1.key.pem"
-cert_ec_public_key = "server/src/tests/certificates/ec/auth.user1.cert.pem"
+[certificate_ca_params]
+master_key = "server/src/tests/certificates/ec/certify-master.key.pem"
 
 # ---------------------------------------------------------------------------
 # SAML SP signing key — uncomment only when running a build with the `saml`
@@ -69,6 +72,12 @@ backend = "sqlite"
 connection_url = "sqlite:///tmp/path.db"
 
 # ---------------------------------------------------------------------------
+# Bootstrap super admin — development password, 12 characters minimum
+# ---------------------------------------------------------------------------
+[bootstrap_admin]
+password = "dev-admin-password"
+
+# ---------------------------------------------------------------------------
 # Dev seed
 # ---------------------------------------------------------------------------
 [dev_seed]
@@ -76,6 +85,8 @@ admin_password = "change_me"
 admin_username = "realm-admin"
 realm_id = "dev-realm"
 
+# 2FA only exists for admin logins: the TOTP user is created as a login of the admin
+# realm `_` (an admin record without realms), not in `realm_id`.
 totp_password = "change_me"
 totp_secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 totp_username = "totp-user"

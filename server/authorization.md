@@ -23,7 +23,7 @@ A **super admin** is a `Admin` record whose `realms` list contains the special s
 
 Super admins can perform **all** management operations: create, read, update, and delete realms and `Admin` records.
 
-The initial super admin (seeded at first start) is the `Admin` record whose credentials are configured by `APP_REALM_ADMIN_USERNAME` / `APP_REALM_ADMIN_INITIAL_PASSWORD`.
+The initial super admin (seeded at first start) is the `Admin` record `admin` (`APP_REALM_ADMIN_USERNAME`), whose password comes from the `[bootstrap_admin]` setting or, without it, is generated and logged once (there is no default password).
 
 ```rust
 pub fn is_super_admin(&self) -> bool {
@@ -44,7 +44,7 @@ pub fn can_administer_realm(&self, realm: &str) -> bool {
 }
 ```
 
-A super admin always satisfies `can_administer_realm` for any realm.
+A super admin always satisfies `can_administer_realm` for any realm. It is a static hint that knows nothing about realm claims (a realm that has admins of its own): the handlers decide with the claim-aware `can_manage_realm` instead, see [authorization_and_administration.md](documentation/docs/authorization_and_administration.md).
 
 ---
 
@@ -56,8 +56,8 @@ A super admin always satisfies `can_administer_realm` for any realm.
 |--------|------|-----------------|
 | `POST` | `/admins/realms` | Super admin |
 | `GET` | `/admins/realms/{id}` | Admin of `id` **or** super admin |
-| `PUT` | `/admins/realms/{id}` | Super admin |
-| `DELETE` | `/admins/realms/{id}` | Super admin |
+| `PUT` | `/admins/realms/{id}` | Admin of `id` **or** super admin, but only while `id` has no admin of its own |
+| `DELETE` | `/admins/realms/{id}` | Admin of `id` **or** super admin (always, to clean up an abandoned realm) |
 | `GET` | `/admins/realms` | Any authenticated admin (filtered) |
 
 > `GET /admins/realms` returns **all** realms for super admins and only the
@@ -68,10 +68,10 @@ A super admin always satisfies `can_administer_realm` for any realm.
 | Method | Path | Who may call it |
 |--------|------|-----------------|
 | `POST` | `/admins` | Super admin **or** realm admin (see below) |
-| `GET` | `/admins/{id}` | Super admin **or** realm admin (see below) |
+| `GET` | `/admins/{id}` | Any super admin (read-only, claimed realms included) **or** realm admin (see below) |
 | `PUT` | `/admins/{id}` | Super admin **or** realm admin (see below) |
 | `DELETE` | `/admins/{id}` | Super admin **or** realm admin (see below) |
-| `GET` | `/admins` | Super admin |
+| `GET` | `/admins` | Super admin (all admins) **or** realm admin (the admins it owns, see below) |
 | `PUT` | `/admins/{id}/realms/{realm_id}` | Admin of `realm_id` **or** super admin |
 | `DELETE` | `/admins/{id}/realms/{realm_id}` | Admin of `realm_id` **or** super admin |
 
@@ -116,7 +116,9 @@ These endpoints manage `UserPass` (username/password) credentials stored per rea
 | `GET` | `/realms/{realm}/userpass` | Admin of `realm` **or** super admin |
 | `GET` | `/admins/userpass` | Super admin only |
 
-> **Cookie-realm constraint:** The `/realms/{R}/…` endpoints authenticate the caller using the cookie issued by `POST /login?realm={R}`. A session created by logging into realm `_` can only authenticate calls to `/realms/_/…`. A realm admin who logs into `_` can therefore only manage credentials in `_` — and only if `can_administer_realm("_")` is true (i.e., they are also a super admin).
+> **Admin logins (realm `_`):** the credentials of `_` are the admins' logins, and each one is managed per login: the caller must manage every admin record whose `userpass` or id is that login, or be a super admin when none does. A realm admin therefore manages its own and its colleagues' logins and 2FA (`/realms/_/totp/*`); the super admin does not manage those of a claimed realm's admins. `GET /realms/_/userpass` is open to every admin and lists only the logins it manages. 2FA exists only in `_`; the TOTP endpoints answer `400` elsewhere.
+>
+> **Admin sessions come from `_`:** admin endpoints (`/admins/*`, `/realms/*`, `/auth/approle/*`, `/auth/kubernetes/*`) only accept a session opened on realm `_` by an admin; a session of any other realm gets `401`. A `_` session authorises calls on `/realms/{R}/…` for every realm the admin may manage (`can_manage_realm`).
 
 ---
 
@@ -209,7 +211,7 @@ To configure a `Admin` record as a realm admin (e.g., for `my_realm`):
 - `Admin.realms` contains realm IDs the `Admin` record **administers**, not realms it is a *member of* in the business sense.
 - Adding `"_"` to a `Admin` record's `realms` list promotes the associated client to super admin — handle with care. The `update_admin` endpoint defends against this for realm admins by validating the body's `realms` list (check 2 of the exclusive-ownership rule above).
 - Every `Admin` record in the system represents an administrator of some scope. There are no non-admin or read-only account types: a `Admin` record is either a **super admin** (administers all realms) or a **realm admin** (administers one or more specific realms).
-- `delete_admin` **cascade-deletes credentials**: when a `Admin` record is deleted, the associated `UserPass` credential rows (matched by `Admin.userpass` username) are also deleted automatically. There is no risk of credential orphaning.
+- `delete_admin` deletes the admin's own `_` login (the credential named by `Admin.userpass`) unless another `Admin` record still uses it. Credentials with the same name in other realms are never deleted.
 - Passwords are hashed with **Argon2id** using a per-user salt derived from the username (SHA-256 → base64).
 - Access control is two-tier (super admin vs. realm admin). Future extensions that require finer-grained roles should add explicit role fields rather than overloading `realms`.
 - A cookie decryption failure (wrong realm key) returns **HTTP 401** — it is treated as an authentication failure, not a server error.

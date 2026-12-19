@@ -1,24 +1,10 @@
 import { ApiError } from "../services/api";
 
 /**
- * Claim names this server sets itself in session JWTs and certificates (see
+ * Claim names this server sets itself in session JWTs (see
  * `reserved_claim_names` in client/src/models/claim_policy.rs); mapped attributes can't use them.
  */
-export const RESERVED_CLAIM_NAMES: readonly string[] = [
-    "iss",
-    "sub",
-    "aud",
-    "exp",
-    "nbf",
-    "iat",
-    "jti",
-    "roles",
-    "as_as",
-    "as_rid",
-    "realm_id",
-    "auth_scheme",
-    "verification_key",
-];
+export const RESERVED_CLAIM_NAMES: readonly string[] = ["iss", "sub", "aud", "exp", "nbf", "iat", "jti", "roles", "as_as", "as_rid"];
 
 /** Signing certificates within this many days of expiry are flagged. */
 export const CERTIFICATE_WARNING_DAYS = 30;

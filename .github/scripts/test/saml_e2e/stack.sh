@@ -9,6 +9,7 @@
 #   KEYCLOAK_IMAGE     Keycloak image (default: pinned digest below)
 #   SAML_E2E_DIR       work dir for keys, configs and metadata (default: /tmp/saml-e2e)
 #   SP_PORT, IDP_PORT  host ports (default: 8443, 9443)
+#   E2E_ADMIN_PASSWORD password of the SP super admin 'admin' (default: saml-e2e-admin-password)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,6 +19,7 @@ KEYCLOAK_IMAGE="${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.4@sha256:9409c59b
 WORK_DIR="${SAML_E2E_DIR:-/tmp/saml-e2e}"
 SP_PORT="${SP_PORT:-8443}"
 IDP_PORT="${IDP_PORT:-9443}"
+E2E_ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-saml-e2e-admin-password}"
 SP_CONTAINER=saml-e2e-sp
 IDP_CONTAINER=saml-e2e-idp
 
@@ -75,6 +77,9 @@ server_ca_chain = "/conf/tls.cert.pem"
 backend = "sqlite"
 connection_url = "sqlite::memory:"
 
+[bootstrap_admin]
+password = "${E2E_ADMIN_PASSWORD}"
+
 [saml_sp_params]
 saml_rsa_private_key = "/conf/saml-sp.key.pem"
 saml_certificate = "/conf/saml-sp.cert.pem"
@@ -118,7 +123,7 @@ wait_for() {
 seed_sp_realm() {
   local jar="$WORK_DIR/admin.cookies" code
   code=$(curl -ks -o /dev/null -w '%{http_code}' -c "$jar" -X POST \
-    -H "Authorization: Basic $(printf 'admin:change_me' | base64)" \
+    -H "Authorization: Basic $(printf 'admin:%s' "$E2E_ADMIN_PASSWORD" | base64)" \
     -H "Content-Type: application/json" -d '{}' "$SP_ORIGIN/login?realm=_")
   [ "$code" = 200 ] || { echo "ERROR: admin login returned $code" >&2; return 1; }
 

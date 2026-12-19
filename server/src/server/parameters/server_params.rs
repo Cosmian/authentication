@@ -3,8 +3,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use crate::{
     AuthError,
     server::parameters::{
-        CertificateJwtParams, DatabaseParams, ProxyParams, SamlSpParams, SessionJwtParams,
-        TlsParams,
+        CertificateCaParams, DatabaseParams, ProxyParams, SamlSpParams, SessionJwtParams, TlsParams,
     },
     session::StaleSessionCollectorConfig,
 };
@@ -20,10 +19,10 @@ pub struct ServerParams {
 
     pub session_jwt_params: Option<SessionJwtParams>,
 
-    /// Optional certificate signing key for `POST /certify`. Deliberately separate from
-    /// `session_jwt_params`. When unset, `/certify` and `/.well-known/certificate-jwks.json`
-    /// are unavailable (500 / 404 respectively) but the rest of the server is unaffected.
-    pub certificate_jwt_params: Option<CertificateJwtParams>,
+    /// Optional master key of `POST /certify`. Deliberately separate from `session_jwt_params`.
+    /// When unset, `/certify` and `/.well-known/certify-ca/{realm_id}` return 500 but the rest
+    /// of the server is unaffected.
+    pub certificate_ca_params: Option<CertificateCaParams>,
 
     /// Optional SAML Service Provider signing key, required before any realm can use SAML.
     /// Checked at startup; a server built without the `saml` feature refuses to start with it.
@@ -91,6 +90,40 @@ pub struct ServerParams {
     /// rate above.
     #[serde(default = "default_login_rate_limit_burst")]
     pub login_rate_limit_burst: u32,
+
+    /// Realm whose userpass accounts may log in through the Vault-compatible
+    /// `POST /v1/auth/userpass/login/{username}` (`bao login -method=userpass`).
+    /// When unset, that endpoint refuses every login. The admin realm `_` is refused.
+    #[serde(default)]
+    pub vault_userpass_realm: Option<String>,
+
+    /// IP addresses or CIDR ranges of the reverse proxies / BFFs allowed to tell the server the
+    /// real client address through `X-Forwarded-For`. The header is honoured only when the
+    /// connecting peer is listed here; from any other peer it is ignored. Empty (the default)
+    /// keys the per-IP login rate limit on the connecting peer.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+
+    /// Consecutive failed logins on one account (realm + username) before that account is
+    /// throttled, whatever the source IP (default: 5).
+    #[serde(default = "default_login_account_max_failures")]
+    pub login_account_max_failures: u32,
+
+    /// Upper bound, in seconds, of the exponential backoff applied to a throttled account
+    /// (default: 900). The backoff starts at one second.
+    #[serde(default = "default_login_account_backoff_max_seconds")]
+    pub login_account_backoff_max_seconds: u64,
+
+    /// Bootstrap super admin settings. Without it, a random password is generated and logged
+    /// once on the first start.
+    #[serde(default)]
+    pub bootstrap_admin: Option<BootstrapAdminParams>,
+
+    /// Allow the TLS, JWT and SAML keys and certificates of the source tree's test fixtures
+    /// (`server/src/tests/certificates`), which are public. By default the server refuses to
+    /// start with them. Development and tests only.
+    #[serde(default)]
+    pub insecure_allow_test_keys: bool,
 }
 
 fn default_login_rate_limit_per_second() -> u32 {
@@ -99,6 +132,79 @@ fn default_login_rate_limit_per_second() -> u32 {
 
 fn default_login_rate_limit_burst() -> u32 {
     10
+}
+
+fn default_login_account_max_failures() -> u32 {
+    5
+}
+
+fn default_login_account_backoff_max_seconds() -> u64 {
+    900
+}
+
+/// Minimum length of the bootstrap admin password and of any password set through the
+/// forced password change at login.
+pub const MIN_PASSWORD_LENGTH: usize = 12;
+
+/// The retired fixed initial password of the bootstrap super admin.
+pub const RETIRED_DEFAULT_PASSWORD: &str = "change_me";
+
+/// Checks the rules every operator-chosen or user-chosen password must follow.
+pub fn validate_password_strength(password: &str) -> crate::AuthResult<()> {
+    if password.chars().count() < MIN_PASSWORD_LENGTH {
+        return Err(crate::AuthError::BadRequest(format!(
+            "the password must be at least {MIN_PASSWORD_LENGTH} characters long"
+        )));
+    }
+    if password == RETIRED_DEFAULT_PASSWORD {
+        return Err(crate::AuthError::BadRequest(format!(
+            "the password must not be '{RETIRED_DEFAULT_PASSWORD}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Settings of the super admin `admin` created in the admin realm `_` on the first start.
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct BootstrapAdminParams {
+    /// Plain-text password of the bootstrap admin.
+    pub password: Option<String>,
+    /// Name of an environment variable that holds the password. Takes precedence over
+    /// `password`; keeps the secret out of the configuration file.
+    pub password_env: Option<String>,
+}
+
+// The server logs its configuration at startup: the password must not be part of it.
+impl std::fmt::Debug for BootstrapAdminParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapAdminParams")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("password_env", &self.password_env)
+            .finish()
+    }
+}
+
+impl BootstrapAdminParams {
+    /// The operator-provided password, if any. `Err` when the variable is unset or the
+    /// password is too weak.
+    pub fn resolve_password(&self) -> crate::AuthResult<Option<String>> {
+        let password = if let Some(env_name) = &self.password_env {
+            Some(std::env::var(env_name).map_err(|_| {
+                crate::AuthError::Init(format!(
+                    "bootstrap_admin: environment variable '{env_name}' (password_env) is not set"
+                ))
+            })?)
+        } else {
+            self.password.clone()
+        };
+        password
+            .map(|password| {
+                validate_password_strength(&password)
+                    .map(|()| password)
+                    .map_err(|e| crate::AuthError::Init(format!("bootstrap_admin: {e}")))
+            })
+            .transpose()
+    }
 }
 
 /// Parameters for seeding a realm-admin on first start in development mode.
@@ -115,7 +221,8 @@ pub struct DevSeedParams {
     /// Takes precedence over `admin_password` when both are set.
     /// Allows keeping secrets out of config files.
     pub admin_password_env: Option<String>,
-    /// Username for a TOTP-enabled regular user in the seeded realm (optional).
+    /// Username of a TOTP-enabled admin login in the admin realm `_` (optional): 2FA only exists
+    /// for admin logins. The admin record has no realm, so it administers nothing.
     pub totp_username: Option<String>,
     /// Plain-text password for the TOTP-enabled user (optional).
     pub totp_password: Option<String>,
@@ -197,47 +304,5 @@ impl ServerParams {
                 "Failed to create encoding key from PEM at {jwt_encoding_key_path}: {e}"
             ))
         })
-    }
-
-    /// Returns `Ok(None)` when `certificate_jwt_params` is unset (the certificate feature is
-    /// disabled). Returns `Err` only when it's set but the PEM file is unreadable/malformed.
-    pub fn get_certificate_decoding_key(&self) -> Result<Option<DecodingKey>, AuthError> {
-        let Some(cert_params) = self.certificate_jwt_params.as_ref() else {
-            return Ok(None);
-        };
-        let path = &cert_params.cert_ec_public_key;
-        let pem = std::fs::read_to_string(path).map_err(|e| {
-            AuthError::Init(format!(
-                "Failed to read certificate decoding key PEM file at {path}: {e}"
-            ))
-        })?;
-        DecodingKey::from_ec_pem(pem.as_bytes())
-            .map(Some)
-            .map_err(|e| {
-                AuthError::Init(format!(
-                    "Failed to create certificate decoding key from PEM at {path}: {e}"
-                ))
-            })
-    }
-
-    /// Returns `Ok(None)` when `certificate_jwt_params` is unset (the certificate feature is
-    /// disabled). Returns `Err` only when it's set but the PEM file is unreadable/malformed.
-    pub fn get_certificate_encoding_key(&self) -> Result<Option<EncodingKey>, AuthError> {
-        let Some(cert_params) = self.certificate_jwt_params.as_ref() else {
-            return Ok(None);
-        };
-        let path = &cert_params.cert_ec_private_key;
-        let pem = std::fs::read_to_string(path).map_err(|e| {
-            AuthError::Init(format!(
-                "Failed to read certificate encoding key PEM file at {path}: {e}"
-            ))
-        })?;
-        EncodingKey::from_ec_pem(pem.as_bytes())
-            .map(Some)
-            .map_err(|e| {
-                AuthError::Init(format!(
-                    "Failed to create certificate encoding key from PEM at {path}: {e}"
-                ))
-            })
     }
 }

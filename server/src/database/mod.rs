@@ -13,9 +13,8 @@ pub use passwords::{
 };
 
 mod r#trait;
-#[cfg(test)]
-pub use r#trait::{APP_REALM_ADMIN_INITIAL_PASSWORD, APP_REALM_ADMIN_USERNAME};
-pub use r#trait::{AppRole, AppSecretId, AppToken, Database, K8sRole};
+pub(crate) use r#trait::conflict_is_ok_if_exists;
+pub use r#trait::{APP_REALM_ADMIN_USERNAME, AppRole, AppSecretId, AppToken, Database, K8sRole};
 
 #[cfg(test)]
 mod tests;

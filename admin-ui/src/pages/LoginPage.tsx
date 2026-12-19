@@ -5,6 +5,8 @@ import { Navigate, useLocation } from "react-router";
 import { useAuth } from "../contexts/AuthContext";
 import type { LoginResult } from "../contexts/AuthContext";
 import { useTheme } from "../contexts/ThemeProvider";
+import { ChangePasswordForm } from "../components/auth/ChangePasswordForm";
+import type { ChangePasswordValues } from "../components/auth/ChangePasswordForm";
 
 const { Title } = Typography;
 
@@ -15,6 +17,8 @@ const LoginPage: React.FC = () => {
 
     const [submitting, setSubmitting] = useState(false);
     const [totpStep, setTotpStep] = useState(false);
+    const [changePasswordStep, setChangePasswordStep] = useState(false);
+    const [totpUsed, setTotpUsed] = useState(false);
     const [credentials, setCredentials] = useState<{ username: string; password: string } | null>(null);
     const [error, setError] = useState<string | null>(null);
 
@@ -40,7 +44,9 @@ const LoginPage: React.FC = () => {
                 setTotpStep(true);
                 break;
             case "change_password":
-                setError(result.message ?? "Your password has expired.");
+                setCredentials(values);
+                setTotpUsed(false);
+                setChangePasswordStep(true);
                 break;
             case "error":
                 setError(result.message ?? "Authentication failed.");
@@ -59,6 +65,11 @@ const LoginPage: React.FC = () => {
         switch (result.status) {
             case "authenticated":
                 break;
+            case "change_password":
+                setTotpUsed(true);
+                setTotpStep(false);
+                setChangePasswordStep(true);
+                break;
             case "error":
                 setError(result.message ?? "Invalid TOTP code.");
                 break;
@@ -66,6 +77,34 @@ const LoginPage: React.FC = () => {
                 setError("Unexpected response from server.");
                 break;
         }
+    };
+
+    const handleChangePassword = async (values: ChangePasswordValues): Promise<void> => {
+        if (!credentials) return;
+        setSubmitting(true);
+        setError(null);
+
+        const result: LoginResult = await login(credentials.username, credentials.password, values.totp_code, values.new_password);
+        setSubmitting(false);
+
+        switch (result.status) {
+            case "authenticated":
+                break;
+            case "error":
+                setError(result.message ?? "The password could not be changed.");
+                break;
+            default:
+                setError("Unexpected response from server.");
+                break;
+        }
+    };
+
+    const backToLogin = (): void => {
+        setTotpStep(false);
+        setChangePasswordStep(false);
+        setTotpUsed(false);
+        setCredentials(null);
+        setError(null);
     };
 
     const outerStyle: React.CSSProperties = branding.backgroundImageUrl
@@ -88,7 +127,14 @@ const LoginPage: React.FC = () => {
 
                     {error && <Alert type="error" message={error} showIcon className="mb-4" closable onClose={() => setError(null)} />}
 
-                    {!totpStep ? (
+                    {changePasswordStep ? (
+                        <ChangePasswordForm
+                            askTotp={totpUsed}
+                            submitting={submitting}
+                            onSubmit={handleChangePassword}
+                            onBack={backToLogin}
+                        />
+                    ) : !totpStep ? (
                         <Form onFinish={handleLogin} layout="vertical" autoComplete="off">
                             <Form.Item name="username" rules={[{ required: true, message: "Username is required" }]}>
                                 <Input prefix={<UserOutlined />} placeholder="Username" size="large" autoFocus />
@@ -126,15 +172,7 @@ const LoginPage: React.FC = () => {
                                     Verify
                                 </Button>
                             </Form.Item>
-                            <Button
-                                type="link"
-                                block
-                                onClick={() => {
-                                    setTotpStep(false);
-                                    setCredentials(null);
-                                    setError(null);
-                                }}
-                            >
+                            <Button type="link" block onClick={backToLogin}>
                                 Back to login
                             </Button>
                         </Form>

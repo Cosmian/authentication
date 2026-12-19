@@ -6,10 +6,13 @@ pub struct Version {
     pub version: String,
 }
 
+mod certify;
+pub use certify::{CertAttribute, CertifyRequest, CertifyResponse};
+
 mod sessions;
 pub use sessions::{
     DeleteSessionsRequest, GetSessionRequest, GetSessionsForClientsRequest,
-    GetSessionsForClientsResponse, SessionsAction, UpsertSessionRequest,
+    GetSessionsForClientsResponse, SessionInfo, SessionsAction,
 };
 
 mod totp;
@@ -22,5 +25,5 @@ pub use app_auth::{
     AppRoleRoleConfigResponse, AppRoleRoleIdData, AppRoleRoleIdResponse, AppRoleRoleRequest,
     AppRoleSecretIdData, AppRoleSecretIdRequest, AppRoleSecretIdResponse, AppTokenData,
     AppTokenLookupResponse, K8sListData, K8sListRolesResponse, K8sLoginRequest, K8sRoleConfigData,
-    K8sRoleConfigResponse, K8sRoleRequest,
+    K8sRoleConfigResponse, K8sRoleRequest, VaultUserpassLoginRequest,
 };

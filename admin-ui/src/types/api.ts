@@ -84,9 +84,8 @@ export interface Admin {
     fido2: string | null;
     digital_credentials: Record<string, string> | null;
     client_certificate: string | null;
-    totp_enabled: boolean | null;
-    totp_secret: string | null;
-    totp_auth_url: string | null;
+    /** Server-owned and read-only: 2FA is managed through the TOTP endpoints, and the secret is never returned. */
+    totp_enabled?: boolean | null;
 }
 
 /** How to set a user's password on create/update — mutually exclusive by construction. */
@@ -115,13 +114,12 @@ export interface UserPass {
     extra_claims?: Record<string, string>;
 }
 
-/** Session data */
-export interface SessionData {
+/** Session as returned by `/sessions`; the session cookie value is never included. */
+export interface SessionInfo {
     session_id: string;
     realm_id: string;
     username: string;
     auth_scheme: AuthScheme;
-    cookie_string: string;
     max_age_seconds: number;
     max_stale_age_seconds: number;
     created_at: number;
@@ -133,6 +131,8 @@ export type AuthenticationNextStep = "Authenticated" | "TotpRequired" | "ChangeP
 /** Login request body */
 export interface LoginRequest {
     totp_code?: string | null;
+    /** Sent after the server answered `ChangePassword`: replaces the password and opens the session. */
+    new_password?: string | null;
 }
 
 /** Authentication result from POST /login */
@@ -256,7 +256,7 @@ export interface K8sRoleRequest {
     bound_audiences: string[];
 }
 
-/** Token metadata returned by GET /auth/token/lookup-self. */
+/** Token metadata returned by GET /v1/auth/token/lookup-self. */
 export interface TokenInfo {
     id: string;
     entity_id: string;

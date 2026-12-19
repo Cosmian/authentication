@@ -74,5 +74,5 @@ if ! grep -q "^## \[$NEW_VERSION\]" CHANGELOG.md; then
   echo "Warning: CHANGELOG.md has no '## [$NEW_VERSION]' entry: write it from CHANGELOG/*.md."
 fi
 if compgen -G "CHANGELOG/*.md" >/dev/null; then
-  echo "Warning: CHANGELOG/ still holds entries: fold them into CHANGELOG.md and delete them."
+  echo "Warning: CHANGELOG/ still holds entries: fold them into CHANGELOG.md, move them to CHANGELOG/$NEW_VERSION/ and link them from the entry."
 fi

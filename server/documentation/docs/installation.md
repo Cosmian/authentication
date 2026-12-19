@@ -112,24 +112,40 @@ the server automatically creates a super-admin account:
 |-------|-------|
 | Realm | `_` (the admin realm) |
 | Username | `admin` |
-| Initial password | `change_me` |
-| `change_password` | `true`, but **not enforced**: realm `_` accepts expired passwords |
+| Password | the `[bootstrap_admin]` password, or a random one (see below) |
+| `change_password` | `false` for an operator-provided password, `true` for a generated one |
 
-These values are fixed: no configuration field or environment variable changes them.
+There is **no default password**. Choose it in the configuration (at least 12
+characters; `change_me` is refused), preferably through an environment variable
+so that the secret stays out of the file:
 
-> **Security:** the initial credentials are well-known and nothing forces you to
-> change them. Right after the first start, change the password from the admin UI
-> (**Credentials**, realm `_`) or through the API:
->
-> ```bash
-> curl --cacert ca.cert.pem -c cookies.txt \
->      -X POST "https://auth.example.com:8443/login?realm=_" -u "admin:change_me"
-> curl --cacert ca.cert.pem -b cookies.txt \
->      -X PUT "https://auth.example.com:8443/realms/_/userpass/admin" \
->      -H "Content-Type: application/json" \
->      -d '{"realm":"_","username":"admin","password_input":{"plaintext":"<new password>"},"change_password":false}'
-> ```
->
+```toml
+[bootstrap_admin]
+password_env = "AUTH_BOOTSTRAP_ADMIN_PASSWORD"
+# or, less safely: password = "<at least 12 characters>"
+```
+
+When the section is left out, the server generates a random 24-character
+password and writes it **once** to its log (`journalctl -u cosmian_auth_verifier`
+for the DEB/RPM packages, `kubectl logs` / `docker logs` otherwise):
+
+```text
+WARN Created the super admin 'admin' in realm '_' with the generated password '…'
+```
+
+A generated password **must be changed at the first login**: `POST /login`
+answers `{"next_step": "ChangePassword", "session_id": null}` and opens no session
+until the request is sent again with the new password (the admin UI does this on
+its login page):
+
+```bash
+curl --cacert ca.cert.pem -c cookies.txt \
+     -X POST "https://auth.example.com:8443/login?realm=_" -u "admin:<generated password>" \
+     -H "Content-Type: application/json" \
+     -d '{"new_password": "<new password, at least 12 characters>"}'
+```
+
+> The bootstrap settings only apply to a database without any administrator.
 > Restrict network access to the admin API (`/login`, `/admins/*`,
 > `/auth/approle/*`, …) to trusted operators.
 
@@ -200,7 +216,7 @@ curl --cacert ca.cert.pem https://auth.example.com:8443/public/version
 # and sets the "_ea_" session cookie in cookies.txt
 curl --cacert ca.cert.pem -c cookies.txt \
      -X POST "https://auth.example.com:8443/login?realm=_" \
-     -u "admin:change_me"
+     -u "admin:$AUTH_BOOTSTRAP_ADMIN_PASSWORD"
 ```
 
 ---

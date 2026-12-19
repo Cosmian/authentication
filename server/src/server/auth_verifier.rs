@@ -1,7 +1,11 @@
 use crate::{
     AdminAuth, AppTokenExtract, AuthResult, AuthResultHelper, CookieAuthSameServer, ExtractRealm,
     InjectAdminRealm, UsernamePasswordAuth,
-    middleware::{EnsureAuth, JwksManager, JwtAuth, LoginRateLimit},
+    certify::CertifyCa,
+    middleware::{
+        AccountThrottle, EnsureAuth, JwksManager, JwtAuth, LoginRateLimit, parse_trusted_proxies,
+        require_super_admin,
+    },
     server::{
         endpoints::{
             add_admin_to_realm,
@@ -17,8 +21,8 @@ use crate::{
             auth_token_lookup_self,
             auth_token_renew_self,
             auth_token_revoke_self,
-            certificate_jwks_well_known,
             certify,
+            certify_ca,
             create_admin,
             create_realm,
             create_userpass,
@@ -53,7 +57,7 @@ use crate::{
             update_admin,
             update_realm,
             update_userpass,
-            upsert_session,
+            vault_userpass_login,
             version_endpoint,
             whoami,
         },
@@ -66,11 +70,13 @@ use actix_web::{
     App, Error, HttpResponse, HttpServer,
     body::MessageBody,
     dev::{ServerHandle, ServiceFactory, ServiceRequest, ServiceResponse},
+    middleware::from_fn,
     web::{self, Data, JsonConfig, PayloadConfig},
 };
 use cosmian_logger::{debug, info, trace, warn};
 use jsonwebtoken::Algorithm;
 use std::{
+    collections::BTreeMap,
     io,
     sync::{Arc, mpsc},
 };
@@ -166,6 +172,73 @@ pub async fn start_auth_verifier(
         .map_err(|e: io::Error| crate::AuthError::Unexpected(format!("{e}")))
 }
 
+/// Warns about admin records sharing a login. The admin lookup refuses such a login (see
+/// `find_admin_by_login`), so those admins cannot log in until the duplicates are fixed.
+async fn warn_on_shared_admin_logins(database: &dyn crate::database::Database) -> AuthResult<()> {
+    let admins = database.list_admins().await?;
+    warn_on_shared_logins(
+        "userpass",
+        admins
+            .iter()
+            .filter_map(|a| a.userpass.as_deref().map(|login| (login, a.id.as_str()))),
+    );
+    warn_on_shared_logins(
+        "jwt",
+        admins
+            .iter()
+            .filter_map(|a| a.jwt.as_deref().map(|login| (login, a.id.as_str()))),
+    );
+    Ok(())
+}
+
+/// Warns about every login of `kind` used by more than one admin id; `logins` yields
+/// `(login, admin id)` pairs.
+fn warn_on_shared_logins<'a>(kind: &str, logins: impl Iterator<Item = (&'a str, &'a str)>) {
+    let mut by_login: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (login, admin_id) in logins {
+        by_login.entry(login).or_default().push(admin_id);
+    }
+    for (login, ids) in by_login.into_iter().filter(|(_, ids)| ids.len() > 1) {
+        warn!(
+            "Admins {ids:?} share the {kind} login '{login}': none of them can log in until this is fixed"
+        );
+    }
+}
+
+/// Opens the database and prepares its first-start content: the admin realm `_`, which must
+/// refuse expired passwords, the bootstrap super admin, and the optional dev seed.
+async fn open_database(
+    params: &ServerParams,
+) -> AuthResult<(DatabaseParams, Arc<dyn crate::database::Database>)> {
+    let database_params = if let Some(ref db_params) = params.database_params {
+        db_params.clone()
+    } else {
+        DatabaseParams {
+            backend: DatabaseBackend::SQLite,
+            connection_url: "sqlite::auth_verifier.db".to_string(),
+            max_connections: 5,
+            min_connections: 1,
+            connect_timeout_secs: 5,
+            idle_timeout_secs: 300,
+            auto_init_schema: true,
+        }
+    };
+    let database = crate::database::create_database(&database_params).await?;
+    super::bootstrap_admin::enforce_admin_realm_password_change(database.as_ref()).await?;
+    super::bootstrap_admin::seed_bootstrap_admin(
+        database.as_ref(),
+        params.bootstrap_admin.as_ref(),
+    )
+    .await?;
+    warn_on_shared_admin_logins(database.as_ref()).await?;
+
+    // If a dev_seed config is present, ensure the seeded realm and realm-admin exist.
+    if let Some(seed) = &params.dev_seed {
+        super::dev_seed::seed_dev_realm_admin(database.as_ref(), seed).await?;
+    }
+    Ok((database_params, database))
+}
+
 /// Prepares the auth server with the given parameters and returns the server instance.
 /// This function is responsible for setting up the database, session store, and Actix app configuration.
 /// It does not start the server, allowing the caller to control when to run it.
@@ -178,6 +251,10 @@ async fn prepare_auth_verifier(
 ) -> AuthResult<(actix_web::dev::Server, Option<tokio::task::JoinHandle<()>>)> {
     // Determine the address to bind the server to.
     let address = format!("{}:{}", &params.host_name, params.host_port);
+
+    // Refuse the public test keys before anything else.
+    super::test_material::refuse_test_material(&params)?;
+    let trusted_proxies = parse_trusted_proxies(&params.trusted_proxies)?;
 
     // Check the SAML signing key before anything else, so a bad key stops the server
     // instead of failing the first SAML login.
@@ -194,26 +271,7 @@ async fn prepare_auth_verifier(
         ));
     }
 
-    let database_params = if let Some(ref db_params) = params.database_params {
-        db_params.clone()
-    } else {
-        DatabaseParams {
-            backend: DatabaseBackend::SQLite,
-            connection_url: "sqlite::auth_verifier.db".to_string(),
-            max_connections: 5,
-            min_connections: 1,
-            connect_timeout_secs: 5,
-            idle_timeout_secs: 300,
-            auto_init_schema: true,
-        }
-    };
-    let database = crate::database::create_database(&database_params).await?;
-
-    // If a dev_seed config is present, ensure the seeded realm and realm-admin exist.
-    if let Some(seed) = &params.dev_seed {
-        use crate::server::dev_seed::seed_dev_realm_admin;
-        seed_dev_realm_admin(database.as_ref(), seed).await?;
-    }
+    let (database_params, database) = open_database(&params).await?;
 
     let session_store_params = params
         .sessions_store_params
@@ -291,37 +349,27 @@ async fn prepare_auth_verifier(
             .map_err(|e| crate::AuthError::Init(format!("Failed to build JWKS: {e}")))?,
     );
 
-    // Certificate signing key for `POST /certify` — optional, and deliberately always ES256
-    // regardless of the (generic) algorithm used for session JWTs. `None` when
-    // `certificate_jwt_params` is unset: /certify and the certificate JWKS become unavailable
-    // but the rest of the server is unaffected.
-    let cert_jwt_config = match (
-        params.get_certificate_encoding_key()?,
-        params.get_certificate_decoding_key()?,
-    ) {
-        (Some(encoding_key), Some(decoding_key)) => Some(Arc::new(JwtTokenConfig {
-            algorithm: Algorithm::ES256,
-            encoding_key,
-            decoding_key,
-        })),
-        _ => None,
-    };
-    let cert_jwks_data = params
-        .certificate_jwt_params
+    // Realm CAs of `POST /certify` — optional. `None` when `certificate_ca_params` is unset:
+    // /certify and the realm CA endpoint become unavailable but the rest of the server is
+    // unaffected.
+    let realm_cas = params
+        .certificate_ca_params
         .as_ref()
-        .map(|cert_params| {
-            let pem = std::fs::read_to_string(&cert_params.cert_ec_public_key).map_err(|e| {
-                crate::AuthError::Init(format!(
-                    "Failed to read certificate public key PEM for JWKS ({}): {e}",
-                    cert_params.cert_ec_public_key
-                ))
-            })?;
-            crate::session::build_jwks_from_pem(&pem).map_err(|e| {
-                crate::AuthError::Init(format!("Failed to build certificate JWKS: {e}"))
-            })
-        })
+        .map(|ca_params| CertifyCa::from_file(&ca_params.master_key))
         .transpose()?
         .map(Arc::new);
+
+    // Created once and shared by every worker: a limiter per worker would multiply the limits
+    // by the number of workers.
+    let login_rate_limit = LoginRateLimit::new(
+        params.login_rate_limit_per_second,
+        params.login_rate_limit_burst,
+        trusted_proxies,
+    );
+    let account_throttle = Arc::new(AccountThrottle::new(
+        params.login_account_max_failures,
+        params.login_account_backoff_max_seconds,
+    ));
 
     // Clone test server params for HttpServer closure
     let server_params = params.clone();
@@ -338,9 +386,10 @@ async fn prepare_auth_verifier(
             default_username.clone(),
             jwt_token_config.clone(),
             jwks_data.clone(),
-            cert_jwt_config.clone(),
-            cert_jwks_data.clone(),
+            realm_cas.clone(),
             saml_state.clone(),
+            login_rate_limit.clone(),
+            account_throttle.clone(),
         )
     });
     let http_server = http_server
@@ -401,9 +450,10 @@ fn build_app(
     default_username: Option<String>,
     jwt_token_config: Arc<JwtTokenConfig>,
     jwks_data: Arc<JwksData>,
-    cert_jwt_config: Option<Arc<JwtTokenConfig>>,
-    cert_jwks_data: Option<Arc<JwksData>>,
+    realm_cas: Option<Arc<CertifyCa>>,
     saml_state: SamlScopeState,
+    login_rate_limit: LoginRateLimit,
+    account_throttle: Arc<AccountThrottle>,
 ) -> App<
     impl ServiceFactory<
         ServiceRequest,
@@ -419,23 +469,21 @@ fn build_app(
 
     // Per-IP rate limiter for the /login endpoint (see ServerParams::login_rate_limit_per_second
     // / login_rate_limit_burst). This limits brute-force credential-stuffing without impacting
-    // normal usage.
-    let login_rate_limit = LoginRateLimit::new(
-        server_params.login_rate_limit_per_second,
-        server_params.login_rate_limit_burst,
-    );
+    // normal usage. The per-account backoff (`account_throttle`) covers guessing spread over
+    // many addresses.
     #[cfg(feature = "saml")]
     let saml_rate_limit = login_rate_limit.clone();
+    let vault_userpass_rate_limit = login_rate_limit.clone();
 
     // Create an `App` instance and configure the passed data and the various scopes
     let app = App::new()
         .app_data(Data::new(server_params.clone()))
         .app_data(Data::new(database.clone()))
+        .app_data(Data::new(account_throttle.clone()))
         .app_data(Data::new(session_store.clone()))
         .app_data(Data::new(jwt_token_config.clone()))
         .app_data(Data::new(jwks_data.clone()))
-        .app_data(Data::new(cert_jwt_config.clone()))
-        .app_data(Data::new(cert_jwks_data.clone()))
+        .app_data(Data::new(realm_cas.clone()))
         .app_data(PayloadConfig::new(1_000_000))
         .app_data(JsonConfig::default().limit(1_000_000));
 
@@ -452,7 +500,10 @@ fn build_app(
     let client_scope = web::scope("/login")
         .wrap(EnsureAuth::new(true, default_username.as_deref()))
         .wrap(JwtAuth::new(jwks_manager.clone()))
-        .wrap(UsernamePasswordAuth::new(database.clone()))
+        .wrap(UsernamePasswordAuth::new(
+            database.clone(),
+            account_throttle.clone(),
+        ))
         .wrap(ExtractRealm::new(database.clone()))
         .wrap(login_rate_limit)
         .wrap(Cors::permissive())
@@ -487,10 +538,7 @@ fn build_app(
     let well_known_scope = web::scope("/.well-known")
         .wrap(Cors::permissive())
         .route("/jwks.json", web::get().to(jwks_well_known))
-        .route(
-            "/certificate-jwks.json",
-            web::get().to(certificate_jwks_well_known),
-        );
+        .route("/certify-ca/{realm_id}", web::get().to(certify_ca));
 
     #[cfg(feature = "swagger-ui")]
     let public_scope = {
@@ -543,7 +591,6 @@ fn build_app(
         ))
         .wrap(ExtractRealm::new(database.clone()))
         .wrap(build_admin_cors(&allowed_origins))
-        .service(upsert_session)
         .service(get_session_by_id)
         .service(get_session)
         .service(get_sessions_for_clients)
@@ -572,28 +619,34 @@ fn build_app(
 
     // ── AppRole-compatible auth scopes ─────────────────────────────────────────
     //
-    // Scope prefixes are kept intentionally specific to avoid Actix-web's
-    // FIFO matching swallowing requests before they reach the right scope.
+    // Vault client routes (what `bao`, SPIRE and the KMS call) live under `/v1/auth/*`,
+    // exactly like OpenBao/Vault. They do not overlap the admin CRUD scopes
+    // (`/auth/approle`, `/auth/kubernetes`), which are unprefixed.
     //
-    // /auth/approle/login  — unauthenticated AppRole login (registered first, most specific)
-    // /auth/kubernetes/login — unauthenticated K8s login
-    // /auth/approle        — AppRole admin CRUD (CookieAuthSameServer + AdminAuth)
-    // /auth/kubernetes     — K8s admin CRUD
-    // /auth/token          — token self-service (AppTokenExtract middleware)
+    // /v1/auth/approle/login          — unauthenticated AppRole login
+    // /v1/auth/kubernetes/login       — unauthenticated K8s login
+    // /v1/auth/userpass/login/{user}  — unauthenticated Vault userpass login
+    // /v1/auth/token                  — token self-service (AppTokenExtract middleware)
+    // /auth/approle, /auth/kubernetes — admin CRUD (CookieAuthSameServer + AdminAuth)
 
-    // Unauthenticated AppRole login — scope must be registered BEFORE /auth/approle
-    // so that /auth/approle/login requests don't fall into the admin scope.
-    let approle_login_scope = web::scope("/auth/approle/login")
+    // The pre-`/v1` login paths are gone. Without this resource they would fall into the
+    // admin scopes below and fail with a misleading cookie/admin error instead of a 404.
+    let legacy_login_resource =
+        web::resource(["/auth/approle/login", "/auth/kubernetes/login"]).to(unsupported_route);
+
+    // Unauthenticated AppRole login
+    let approle_login_scope = web::scope("/v1/auth/approle/login")
         .wrap(Cors::permissive())
         .service(approle_login);
 
     // Unauthenticated K8s login
-    let k8s_login_scope = web::scope("/auth/kubernetes/login")
+    let k8s_login_scope = web::scope("/v1/auth/kubernetes/login")
         .wrap(Cors::permissive())
         .service(k8s_login);
 
-    // AppRole admin CRUD
+    // AppRole admin CRUD (global roles: super admins only)
     let approle_admin_scope = web::scope("/auth/approle")
+        .wrap(from_fn(require_super_admin))
         .wrap(AdminAuth::new(database.clone()))
         .wrap(CookieAuthSameServer::new(
             session_store.clone(),
@@ -608,8 +661,9 @@ fn build_app(
         .service(approle_get_role)
         .service(approle_list_roles);
 
-    // K8s admin CRUD
+    // K8s admin CRUD (global roles: super admins only)
     let k8s_admin_scope = web::scope("/auth/kubernetes")
+        .wrap(from_fn(require_super_admin))
         .wrap(AdminAuth::new(database.clone()))
         .wrap(CookieAuthSameServer::new(
             session_store.clone(),
@@ -622,7 +676,7 @@ fn build_app(
         .service(k8s_list_roles);
 
     // Token self-service (requires valid X-Vault-Token header)
-    let auth_token_scope = web::scope("/auth/token")
+    let auth_token_scope = web::scope("/v1/auth/token")
         .wrap(AppTokenExtract::new(database.clone()))
         .wrap(Cors::permissive())
         .service(auth_token_lookup_self)
@@ -639,13 +693,20 @@ fn build_app(
         .service(realms_crud_scope)
         .service(app_scope)
         .service(admins_scope)
-        // App auth scopes — most-specific prefixes first so Actix-web doesn't
-        // swallow requests before they reach the right scope.
-        .service(approle_login_scope) // /auth/approle/login  (unauthenticated)
-        .service(k8s_login_scope) // /auth/kubernetes/login (unauthenticated)
+        // App auth scopes. The legacy login resource must precede the admin scopes so
+        // old `/auth/{approle,kubernetes}/login` clients get a 404, not an admin error.
+        .service(legacy_login_resource)
+        .service(approle_login_scope) // /v1/auth/approle/login  (unauthenticated)
+        .service(k8s_login_scope) // /v1/auth/kubernetes/login (unauthenticated)
+        .service(
+            web::scope("/v1/auth/userpass/login")
+                .wrap(Cors::permissive())
+                .wrap(vault_userpass_rate_limit)
+                .service(vault_userpass_login),
+        ) // /v1/auth/userpass/login/{username} (unauthenticated)
         .service(approle_admin_scope) // /auth/approle        (admin CRUD)
         .service(k8s_admin_scope) // /auth/kubernetes     (admin CRUD)
-        .service(auth_token_scope) // /auth/token          (self-service)
+        .service(auth_token_scope) // /v1/auth/token       (self-service)
         // Structured fallback for any unmatched route (e.g. a SPIRE server
         // misconfigured with an unsupported auth method such as `cert_auth`,
         // which has no `/auth/cert/*` handler). Without this, Actix returns a

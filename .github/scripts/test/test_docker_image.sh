@@ -15,8 +15,10 @@ else
   BASE_URL="http://127.0.0.1:${PORT}"
 fi
 
-# Default admin credentials seeded on first start (username=admin, password=change_me)
-ADMIN_BASIC=$(printf 'admin:change_me' | base64)
+# The super admin is created on first start with the password given in
+# AUTH_BOOTSTRAP_ADMIN_PASSWORD (there is no default password).
+ADMIN_PASSWORD="${AUTH_BOOTSTRAP_ADMIN_PASSWORD:-docker-test-admin-password}"
+ADMIN_BASIC=$(printf 'admin:%s' "$ADMIN_PASSWORD" | base64)
 
 PASS=0
 FAIL=0
@@ -57,7 +59,8 @@ assert_contains() {
 
 # ── Start container ────────────────────────────────────────────────────────
 
-CID=$(docker run -d -p "${PORT}:${PORT}" "$IMAGE_NAME" 2>/dev/null)
+CID=$(docker run -d -p "${PORT}:${PORT}" \
+  -e "AUTH_BOOTSTRAP_ADMIN_PASSWORD=${ADMIN_PASSWORD}" "$IMAGE_NAME" 2>/dev/null)
 echo "Container ID: $CID"
 trap 'echo "Stopping container…"; docker stop "$CID" 2>/dev/null || true; docker rm -f "$CID" 2>/dev/null || true' EXIT
 
@@ -128,6 +131,18 @@ HTTP_CODE=$(ca_curl -o /dev/null -w '%{http_code}' \
   "$BASE_URL/login?realm=_")
 assert_eq "HTTP 401" "401" "$HTTP_CODE"
 
+# ── POST /login — the retired default credential → 401 ────────────────────
+
+echo "Test: POST /login?realm=_ with the retired default admin/change_me → 401"
+DEFAULT_BASIC=$(printf 'admin:change_me' | base64)
+HTTP_CODE=$(ca_curl -o /dev/null -w '%{http_code}' \
+  -X POST \
+  -H "Authorization: Basic ${DEFAULT_BASIC}" \
+  -H "Content-Type: application/json" \
+  -d '{}' \
+  "$BASE_URL/login?realm=_")
+assert_eq "HTTP 401" "401" "$HTTP_CODE"
+
 # ── POST /login — unknown realm → 404 ─────────────────────────────────────
 
 echo "Test: POST /login?realm=nonexistent → 401"
@@ -155,8 +170,7 @@ assert_eq "HTTP 200" "200" "$HTTP_CODE"
 LOGIN_BODY=$(cat /tmp/auth_login.json)
 assert_contains "next_step present" '"next_step"' "$LOGIN_BODY"
 assert_contains "session_id present" '"session_id"' "$LOGIN_BODY"
-# The seeded admin has change_password=true; the server issues a session
-# and returns Authenticated (password change is enforced at the UI level).
+# The password comes from the operator, so no change is required.
 assert_contains "authenticated" '"Authenticated"' "$LOGIN_BODY"
 COOKIE_LINE=$(grep -i "_ea_" /tmp/auth_cookies.txt 2>/dev/null || true)
 if [ -n "$COOKIE_LINE" ]; then
@@ -183,6 +197,45 @@ echo "Test: GET /whoami?realm=_ without cookie → 401"
 HTTP_CODE=$(ca_curl -o /dev/null -w '%{http_code}' \
   "$BASE_URL/whoami?realm=_")
 assert_eq "HTTP 401" "401" "$HTTP_CODE"
+
+echo ""
+echo "── Bootstrap password and packaged files ─────────────────────────────"
+
+# Without a bootstrap password, the super admin gets a random one, logged once, which must
+# be changed at the first login; admin/change_me never works.
+GEN_PORT="${AUTH_SERVER_GENERATED_PORT:-8082}"
+GEN_CID=$(docker run -d -p "${GEN_PORT}:8080" "$IMAGE_NAME" 2>/dev/null)
+GEN_UP=false
+for _ in $(seq 1 30); do
+  if ca_curl -o /dev/null "https://127.0.0.1:${GEN_PORT}/public/version" 2>/dev/null; then
+    GEN_UP=true
+    break
+  fi
+  sleep 1
+done
+if [ "$GEN_UP" = true ]; then
+  echo "Test: no bootstrap password → generated password, admin/change_me refused"
+  assert_contains "generated password logged once" "generated password" "$(docker logs "$GEN_CID" 2>&1)"
+  HTTP_CODE=$(ca_curl -o /dev/null -w '%{http_code}' \
+    -X POST \
+    -H "Authorization: Basic ${DEFAULT_BASIC}" \
+    -H "Content-Type: application/json" \
+    -d '{}' \
+    "https://127.0.0.1:${GEN_PORT}/login?realm=_")
+  assert_eq "HTTP 401" "401" "$HTTP_CODE"
+else
+  echo "  FAIL  server without bootstrap password did not start"
+  docker logs "$GEN_CID" 2>&1 || true
+  FAIL=$((FAIL + 1))
+fi
+docker rm -f "$GEN_CID" >/dev/null 2>&1 || true
+
+# The image must not ship a database, the public test keys or the dev configuration.
+echo "Test: image contains no database, test key or dev configuration"
+LEAKED=$(docker export "$CID" 2>/dev/null \
+  | tar -t 2>/dev/null \
+  | grep -E '(\.db|\.p12)$|/auth\.[a-z0-9.]*\.pem$|tests/certificates|auth_verifier\.dev\.toml' || true)
+assert_eq "no sensitive artifact in the image" "" "$LEAKED"
 
 # ── SAML build check (EXPECT_SAML=1) ───────────────────────────────────────
 # A server built without the `saml` feature refuses to start when [saml_sp_params]

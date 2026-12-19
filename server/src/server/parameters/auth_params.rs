@@ -7,16 +7,13 @@ pub struct SessionJwtParams {
     pub jwt_ec_public_key: String,
 }
 
-/// Signing key for `POST /certify` certificates. Deliberately separate from
-/// [`SessionJwtParams`]: certificates are long-lived and always ES256, so they must never be
-/// verifiable with the (possibly shorter-lived, algorithm-configurable) session JWT key.
+/// Master key of `POST /certify`: each realm's CA key is derived from it and the realm ID.
+/// Deliberately separate from [`SessionJwtParams`]: a certificate is not a session token.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct CertificateJwtParams {
-    /// The path to the certificate EC private key PEM file used for signing certificates
-    pub cert_ec_private_key: String,
-
-    /// The path to the certificate EC public key PEM file used for verifying certificates
-    pub cert_ec_public_key: String,
+pub struct CertificateCaParams {
+    /// Path to the master key: a PKCS#8 PEM P-384 private key. Replacing it replaces every
+    /// realm's CA.
+    pub master_key: String,
 }
 
 /// This server's SAML Service Provider signing key, shared by all SAML realms. It signs our

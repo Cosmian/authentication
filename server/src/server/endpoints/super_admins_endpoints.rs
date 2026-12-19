@@ -66,6 +66,19 @@ pub async fn create_realm(
         ));
     }
 
+    // A realm ID is a single URL path segment.
+    if realm.id.is_empty()
+        || !realm
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(AuthError::BadRequest(format!(
+            "realm ID '{}' must be non-empty and use only ASCII letters, digits, _ and -",
+            realm.id
+        )));
+    }
+
     check_saml_params(&mut realm, &server_params)?;
 
     info!(
@@ -144,6 +157,21 @@ pub async fn update_realm(
     let mut realm = realm.into_inner();
     // Ensure the ID in the path matches the ID in the payload
     realm.id = realm_id;
+
+    // The admin realm must keep refusing expired passwords, or the forced change of the
+    // bootstrap admin's password could be switched off.
+    if realm.id == crate::models::ADMIN_REALM
+        && realm
+            .auth_params
+            .username_password_params
+            .as_ref()
+            .is_some_and(|params| params.allow_expired_passwords)
+    {
+        return Err(AuthError::BadRequest(format!(
+            "the admin realm '{}' cannot allow expired passwords",
+            crate::models::ADMIN_REALM
+        )));
+    }
 
     check_saml_params(&mut realm, &server_params)?;
 

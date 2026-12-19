@@ -17,8 +17,7 @@ pub use realms_endpoints::{
 
 mod client_endpoints;
 pub use client_endpoints::{
-    certificate_jwks_well_known, certify, jwks_well_known, login, roles_endpoint, version_endpoint,
-    whoami,
+    certify, certify_ca, jwks_well_known, login, roles_endpoint, version_endpoint, whoami,
 };
 #[cfg(feature = "swagger-ui")]
 pub use client_endpoints::{openapi_yaml_endpoint, swagger_ui_endpoint};
@@ -29,11 +28,14 @@ pub use totp_endpoints::{totp_disable, totp_generate, totp_verify};
 mod sessions_endpoints;
 pub use sessions_endpoints::{
     delete_expired_sessions, delete_sessions, delete_sessions_for_realm, get_session,
-    get_session_by_id, get_sessions_for_clients, upsert_session,
+    get_session_by_id, get_sessions_for_clients,
 };
 
 mod auth_token;
 pub use auth_token::{auth_token_lookup_self, auth_token_renew_self, auth_token_revoke_self};
+
+mod userpass_login;
+pub use userpass_login::vault_userpass_login;
 
 mod approle;
 pub use approle::{
@@ -45,7 +47,11 @@ pub use approle::{
 mod kubernetes;
 pub use kubernetes::{k8s_create_role, k8s_delete_role, k8s_get_role, k8s_list_roles, k8s_login};
 
-use crate::{AuthError, database::Database, models::Admin};
+use crate::{
+    AuthError, AuthScheme,
+    database::Database,
+    models::{ADMIN_REALM, Admin},
+};
 use actix_web::HttpMessage;
 use actix_web::HttpRequest;
 use actix_web::web::Data;
@@ -62,14 +68,17 @@ pub fn admin_from_request(req: &HttpRequest) -> Result<Admin, AuthError> {
 
 // ── Realm-claim authorization ───────────────────────────────────────────────
 
-/// Whether `requester` may administer `realm_id`.
+/// Whether `requester` may change `realm_id` or act on what it holds (credentials, admins).
 ///
 /// Direct membership (`requester.realms` contains `realm_id`) always grants
 /// access. A super admin who is not a direct member may act on the realm only
 /// while it has no admin of its own yet (bootstrap). Once any admin is scoped
-/// to the realm, only that realm's own admins may act on it — including
-/// reading it — and the super admin loses access until it becomes
-/// admin-less again.
+/// to the realm, only that realm's own admins may act on it, and the super
+/// admin loses access until it becomes admin-less again.
+///
+/// Reads and deletions a super admin keeps (the realm itself, its admins, see
+/// `get_realm`, `list_realms`, `delete_realm`, `get_admin`, `list_admins`) do
+/// not go through this function.
 pub async fn can_manage_realm(
     requester: &Admin,
     realm_id: &str,
@@ -121,6 +130,93 @@ pub fn realm_manageable_given_claims(
 ) -> bool {
     requester.realms.iter().any(|r| r == realm_id)
         || (requester.is_super_admin() && !claimed_realms.contains(realm_id))
+}
+
+// ── Admin logins ────────────────────────────────────────────────────────────
+//
+// An admin logs in with a credential of the admin realm `_`, linked to its record only by name:
+// `Admin.userpass`. A `_` login `u` is used by every admin record whose `userpass` is `u` or whose
+// id is `u`. To create, read, change or delete that login, or its 2FA, the requester must manage
+// every record using it; when none does, only a super admin may.
+
+/// The admin records using the `_` login `username`.
+pub async fn admins_using_login(
+    database: &Data<Arc<dyn Database>>,
+    username: &str,
+) -> Result<Vec<Admin>, AuthError> {
+    let mut admins = database
+        .find_admins_by_auth_scheme(AuthScheme::UsernamePassword, username)
+        .await?;
+    if let Some(named) = database.get_admin(username).await?
+        && !admins.iter().any(|a| a.id == named.id)
+    {
+        admins.push(named);
+    }
+    Ok(admins)
+}
+
+/// Whether `requester` may manage the `_` login `username` and its 2FA.
+pub async fn can_manage_admin_login(
+    requester: &Admin,
+    username: &str,
+    database: &Data<Arc<dyn Database>>,
+) -> Result<bool, AuthError> {
+    let admins = admins_using_login(database, username).await?;
+    if admins.is_empty() {
+        return Ok(requester.is_super_admin());
+    }
+    for admin in &admins {
+        if !can_manage_admin_realms(requester, &admin.realms, database).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Credentials and 2FA: per login in the admin realm, per realm elsewhere.
+pub async fn can_manage_credentials(
+    requester: &Admin,
+    realm_id: &str,
+    username: &str,
+    database: &Data<Arc<dyn Database>>,
+) -> Result<bool, AuthError> {
+    if realm_id == ADMIN_REALM {
+        can_manage_admin_login(requester, username, database).await
+    } else {
+        can_manage_realm(requester, realm_id, database).await
+    }
+}
+
+/// Pure version of the exclusive-ownership check for one admin record, for lists.
+pub fn admin_manageable_given_claims(
+    requester: &Admin,
+    admin: &Admin,
+    claimed_realms: &HashSet<String>,
+) -> bool {
+    if admin.realms.is_empty() {
+        return requester.is_super_admin();
+    }
+    admin
+        .realms
+        .iter()
+        .all(|r| realm_manageable_given_claims(requester, r, claimed_realms))
+}
+
+/// Pure version of [`can_manage_admin_login`], given every admin record and the claimed realms.
+pub fn login_manageable_given_claims(
+    requester: &Admin,
+    username: &str,
+    admins: &[Admin],
+    claimed_realms: &HashSet<String>,
+) -> bool {
+    let mut users = admins
+        .iter()
+        .filter(|a| a.userpass.as_deref() == Some(username) || a.id == username)
+        .peekable();
+    if users.peek().is_none() {
+        return requester.is_super_admin();
+    }
+    users.all(|a| admin_manageable_given_claims(requester, a, claimed_realms))
 }
 
 // ── Shared app token helper ─────────────────────────────────────────────────
