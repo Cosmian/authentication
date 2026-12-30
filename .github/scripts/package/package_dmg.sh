@@ -84,10 +84,20 @@ else
   exit 1
 fi
 
-$PACKAGER \
-  --manifest-path server/Cargo.toml \
-  --release \
-  --formats dmg
+# hdiutil intermittently fails with "Resource busy" on GitHub macOS runners: retry.
+for attempt in 1 2 3; do
+  if $PACKAGER \
+    --manifest-path server/Cargo.toml \
+    --release \
+    --formats dmg; then
+    break
+  fi
+  [ "$attempt" -lt 3 ] || exit 1
+  echo "DMG packaging failed (attempt $attempt/3); retrying in 15s…" >&2
+  # Drop partial images (create-dmg's rw.*.dmg) so the collection step below cannot pick them up.
+  rm -f target/release/*.dmg
+  sleep 15
+done
 
 OUT_DIR="$REPO_ROOT/result-dmg-${BUILD_TAG}"
 mkdir -p "$OUT_DIR"
