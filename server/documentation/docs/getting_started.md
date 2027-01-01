@@ -1,107 +1,16 @@
 # Getting Started
 
-This guide walks through deploying the Authentication Verifier from scratch: compiling the binary, writing a configuration file, bootstrapping the first administrator, and verifying the setup using `curl` and the `auth_client` crate.
+This guide walks through a first session with the Authentication Verifier using `curl` and the `auth_client` crate.
 
 ---
 
 ## Prerequisites
 
-| Requirement | Version |
-|-------------|---------|
-| Rust toolchain | ≥ 1.91.0 (see `rust-toolchain.toml`) |
-| OpenSSL / LibreSSL | Any modern version (for key generation) |
-| PostgreSQL / MySQL / Redis | Optional — defaults to SQLite |
+A running Authentication Verifier: follow [Installation](./installation.md) up to **7. Verify**. The commands below reuse its `ca.cert.pem` and the bootstrap admin password.
 
 ---
 
-## 1. Build the Binary
-
-From the workspace root:
-
-```bash
-cargo build --release --bin auth_verifier
-```
-
-The binary is placed at `target/release/auth_verifier`.
-
----
-
-## 2. Generate TLS Certificates
-
-The server requires a TLS certificate at startup. For a development setup, generate self-signed EC P-256 certificates:
-
-```bash
-# Generate CA key and self-signed CA certificate
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out ca.key.pem
-openssl req -new -x509 -days 3650 -key ca.key.pem -out ca.cert.pem \
-    -subj "/CN=My Auth CA" \
-    -addext "basicConstraints=CA:TRUE" \
-    -addext "keyUsage=digitalSignature,cRLSign,keyCertSign"
-
-# Generate server key
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out server.key.pem
-
-# Generate server certificate signed by the CA
-openssl req -new -key server.key.pem -out server.csr \
-    -subj "/CN=localhost" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
-openssl x509 -req -sha256 -in server.csr -CA ca.cert.pem -CAkey ca.key.pem \
-    -CAcreateserial -out server.cert.pem -days 365 \
-    -extfile <(echo "subjectAltName=IP:127.0.0.1,DNS:localhost")
-```
-
-For production, use certificates issued by a trusted CA or an internal PKI.
-
----
-
-## 3. Write the Configuration File
-
-Create `auth_verifier.toml`:
-
-```toml
-host_name = "0.0.0.0"
-host_port = 8443
-
-[tls_params]
-server_private_key = "server.key.pem"
-server_certificate = "server.cert.pem"
-server_ca_chain    = "ca.cert.pem"
-
-[database_params]
-backend        = "sqlite"
-connection_url = "sqlite://auth_verifier.db"
-
-[bootstrap_admin]
-password_env = "AUTH_BOOTSTRAP_ADMIN_PASSWORD"   # at least 12 characters
-```
-
-See [server_configuration.md](server_configuration.md) for the full configuration reference.
-
----
-
-## 4. Bootstrap the First Super Admin
-
-On the **first startup**, the server creates the super admin `admin` in the admin realm `_`, with the password given in `[bootstrap_admin]`:
-
-```bash
-export AUTH_BOOTSTRAP_ADMIN_PASSWORD='<at least 12 characters>'
-./target/release/auth_verifier auth_verifier.toml
-```
-
-> **Security:** there is no default password. Without `[bootstrap_admin]`, the server generates a random one, writes it **once** to its log and requires it to be changed at the first login, as shown in [Installation](installation.md#5-bootstrap-the-first-administrator).
-
----
-
-## 5. Verify the Server Is Running
-
-```bash
-# Verify the server answers (requires the CA cert for TLS verification)
-curl --cacert ca.cert.pem https://localhost:8443/public/version
-# → "0.1.2"
-```
-
----
-
-## 6. Log In as Super Admin
+## 1. Log In as Super Admin
 
 ```bash
 curl --cacert ca.cert.pem \
@@ -124,7 +33,7 @@ and sets the `_ea_` session cookie (stored in `cookies.txt`).
 
 ---
 
-## 7. Create Your First Realm
+## 2. Create Your First Realm
 
 With the admin session cookie:
 
@@ -147,7 +56,7 @@ curl --cacert ca.cert.pem \
 
 ---
 
-## 8. Create a Client Credential
+## 3. Create a Client Credential
 
 ```bash
 # Create a username/password credential for "alice" in "my-service"
@@ -167,7 +76,7 @@ curl --cacert ca.cert.pem \
 
 ---
 
-## 9. Authenticate as a Client
+## 4. Authenticate as a Client
 
 ```bash
 curl --cacert ca.cert.pem \
@@ -179,7 +88,7 @@ curl --cacert ca.cert.pem \
 
 ---
 
-## 10. Validate the Session from Your API Server
+## 5. Validate the Session from Your API Server
 
 In your API server code, use the `auth_client` crate:
 

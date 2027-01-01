@@ -477,7 +477,7 @@ Raw token values and raw secret IDs are never written to the database — only t
 
 The Authentication Verifier's `/v1/auth/token/lookup-self` endpoint is the only point of contact between the Authentication Verifier and the KMS. The KMS calls it to validate every `X-Vault-Token` presented to its `/v1/transit/*` and `/v1/<pki_mount>/*` scopes.
 
-Configure the KMS to point at the Authentication Verifier with these parameters (see [KMS SPIRE/SPIFFE integration guide](../key_management_system/integrations/spire_spiffe.md#configuration-reference)):
+Configure the KMS to point at the Authentication Verifier with these parameters (see [KMS SPIRE/SPIFFE integration guide](../key_management_system/integrations/spire_spiffe_reference.md#configuration-reference)):
 
 ```toml
 [vault]

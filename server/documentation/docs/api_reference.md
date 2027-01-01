@@ -6,24 +6,6 @@ All endpoints are served over **HTTPS only**. The base URL is `https://{host}:{p
 
 ---
 
-## Table of Contents
-
-- [Public Endpoints](#public-endpoints)
-- [Authentication — Login and Session Claims](#authentication--login-and-session-claims)
-  - [`POST /certify`](#post-certify)
-- [SAML 2.0 Single Sign-On](#saml-20-single-sign-on)
-- [Session Management](#session-management)
-- [Machine Authentication (AppRole / Kubernetes / Token)](#machine-authentication-approle--kubernetes--token)
-- [Realm Administration](#realm-administration)
-- [Admin Administration](#admin-administration)
-- [Credential Management](#credential-management)
-- [TOTP Management](#totp-management)
-- [Common Response Codes](#common-response-codes)
-- [Authentication for Admin Endpoints](#authentication-for-admin-endpoints)
-- [Data Types](#data-types)
-
----
-
 ## Public Endpoints
 
 No authentication required.
@@ -47,7 +29,9 @@ Content-Type: text/plain
 
 Returns the JSON Web Key Set containing the server's public key(s) for JWT signature verification.
 
-> **Note:** Only available in test builds. Production deployments expose JWKS through the Identity Provider's own JWKS endpoint.
+!!! note
+
+    Only available in test builds. Production deployments expose JWKS through the Identity Provider's own JWKS endpoint.
 
 #### Response
 

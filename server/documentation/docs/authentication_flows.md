@@ -21,8 +21,9 @@ Flows 1–4 and 8 produce a **session cookie** (`_ea_`) used by human and admini
 
 The Authentication Verifier sits in front of your application. Every **client** must prove its identity to the Authentication Verifier before it can access any protected resource. Once authenticated, the server issues a **session cookie** (`_ea_`) that the client presents on subsequent API requests.
 
-```text
-Client ──► Authentication Verifier ──► Session Cookie ──► Your API ──► Services
+```mermaid
+flowchart LR
+  C[Client] --> AV[Authentication Verifier] --> SC[Session Cookie] --> API[Your API] --> S[Services]
 ```
 
 > **Terminology note:** Throughout this documentation, **client** means any entity that authenticates against the `/login` endpoint — a human via browser, the Auth CLI, or a machine/service account. An **Admin** (capitalised) is a database record representing an administrator account (super admin or realm admin). See [index.md](index.md#terminology) for the full glossary.
@@ -126,10 +127,12 @@ sequenceDiagram
     EA-->>U: 200 OK<br/>Set-Cookie: _ea_=<cookie_string><br/>{"next_step":"Authenticated"}
 ```
 
-> **Note:** The `next_step` field in the response tells the client what to do next:
->
-> - `"Authenticated"` — login complete, cookie issued
-> - `"TotpRequired"` — provide a TOTP code to proceed
+!!! note
+
+    The `next_step` field in the response tells the client what to do next:
+
+    - `"Authenticated"` — login complete, cookie issued
+    - `"TotpRequired"` — provide a TOTP code to proceed
 
 See [two_factor_authentication.md](two_factor_authentication.md) for the full TOTP enrollment and management flows.
 
@@ -607,6 +610,8 @@ in DB, not expired?}
 → self-service handler]
 ```
 
-> **Note:** AppRole login (`POST /v1/auth/approle/login`) and Kubernetes login (`POST /v1/auth/kubernetes/login`) are unauthenticated — the credential is the request body. They are not represented above.
+!!! note
+
+    AppRole login (`POST /v1/auth/approle/login`) and Kubernetes login (`POST /v1/auth/kubernetes/login`) are unauthenticated — the credential is the request body. They are not represented above.
 
 ---

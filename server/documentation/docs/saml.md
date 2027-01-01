@@ -8,23 +8,6 @@ for the API servers that validate sessions: a SAML session is a session like any
 
 ---
 
-## Table of Contents
-
-- [What is supported](#what-is-supported)
-- [Architecture](#architecture)
-- [Prerequisites](#prerequisites)
-- [Step 1 — Create the SP signing key](#step-1--create-the-sp-signing-key)
-- [Step 2 — Configure the realm](#step-2--configure-the-realm)
-- [Step 3 — Register the realm at the IdP](#step-3--register-the-realm-at-the-idp)
-- [Step 4 — Sign users in from your application](#step-4--sign-users-in-from-your-application)
-- [Login flow](#login-flow)
-- [Identity mapping](#identity-mapping)
-- [Security checks](#security-checks)
-- [Certificate and key rotation](#certificate-and-key-rotation)
-- [Troubleshooting](#troubleshooting)
-
----
-
 ## What is supported
 
 | Supported | Not supported |

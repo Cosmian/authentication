@@ -8,28 +8,6 @@ The `auth_client` crate provides an HTTP client and shared types for interacting
 
 ---
 
-## Table of Contents
-
-- [Installation](#installation)
-- [Building a Client](#building-a-client)
-- [Authentication Schemes](#authentication-schemes)
-- [Session Validation](#session-validation)
-- [Session Actions — Log Out Everywhere](#session-actions--log-out-everywhere)
-- [Logging In](#logging-in)
-- [Realm Management](#realm-management)
-- [Admin Management](#admin-management)
-- [Credential Management](#credential-management)
-- [TOTP Management](#totp-management)
-- [Machine Authentication (AppRole / Kubernetes / Token)](#machine-authentication-approle--kubernetes--token)
-- [Public Endpoints](#public-endpoints)
-- [Error Handling](#error-handling)
-- [Types Reference](#types-reference)
-  - [`ClientClaims`](#clientclaims)
-    - [Reading roles from a validated session](#reading-roles-from-a-validated-session)
-- [Actix-web Integration Example](#actix-web-integration-example)
-
----
-
 ## Installation
 
 Add to your `Cargo.toml`:

@@ -16,33 +16,6 @@ A fully commented sample configuration is provided in `auth_verifier.toml` at th
 
 ---
 
-## Table of Contents
-
-- [Server Configuration Reference](#server-configuration-reference)
-  - [Table of Contents](#table-of-contents)
-  - [Network Binding](#network-binding)
-    - [Development shortcut](#development-shortcut)
-  - [TLS Configuration](#tls-configuration)
-    - [Generating certificates](#generating-certificates)
-  - [Session JWT Keys](#session-jwt-keys)
-  - [Certificate Master Key](#certificate-master-key)
-  - [Vault Userpass Login](#vault-userpass-login)
-  - [Login Protection](#login-protection)
-  - [SAML Service Provider Key](#saml-service-provider-key)
-  - [Primary Database](#primary-database)
-    - [Redis](#redis)
-  - [Session Store](#session-store)
-  - [Stale Session Collector](#stale-session-collector)
-  - [Forward Proxy](#forward-proxy)
-  - [API Documentation (Swagger UI)](#api-documentation-swagger-ui)
-  - [Initial Super Admin](#initial-super-admin)
-  - [Public Test Keys](#public-test-keys)
-  - [Complete Example — Production (PostgreSQL + Redis)](#complete-example--production-postgresql--redis)
-  - [Complete Example — Development (SQLite in-memory)](#complete-example--development-sqlite-in-memory)
-  - [Realm Authentication Parameters](#realm-authentication-parameters)
-
----
-
 ## Network Binding
 
 ```toml
@@ -114,7 +87,7 @@ server_ca_chain = "certificates/ca.cert.pem"  # REQUIRED
 
 ### Generating certificates
 
-See [getting_started.md](getting_started.md#2-generate-tls-certificates) for commands to generate self-signed development certificates.
+See [getting_started.md](installation.md#3-provide-tls-certificates) for commands to generate self-signed development certificates.
 
 For production, use certificates issued by a trusted CA (Let's Encrypt, an internal PKI, etc.).
 
@@ -417,7 +390,9 @@ curl -k https://<host_name>:<host_port>/public/openapi.yaml
 
 The YAML schema is embedded at compile time from `server/documentation/openapi.yaml`. Any change to that file takes effect after the next build.
 
-> **Note:** The Swagger UI page loads JavaScript and CSS from `unpkg.com`. In air-gapped environments the page will load but the UI assets will be missing. Serve the raw YAML instead and use a local Swagger UI deployment or [editor.swagger.io](https://editor.swagger.io).
+!!! note
+
+    The Swagger UI page loads JavaScript and CSS from `unpkg.com`. In air-gapped environments the page will load but the UI assets will be missing. Serve the raw YAML instead and use a local Swagger UI deployment or [editor.swagger.io](https://editor.swagger.io).
 
 ---
 

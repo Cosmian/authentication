@@ -323,7 +323,9 @@ Alice **cannot**:
 - Manage any other realm, or any other admin's login or 2FA (the super admin's included)
 - Manage users whose `realms` includes something other than `my_realm`
 
-> **Note:** `my_realm` is now claimed. From this point on, the super admin who set Alice up also loses the ability to create further admins, manage credentials (Alice's own login and 2FA included), or update the config in `my_realm` — only Alice (and any admin she adds) can. The super admin can still read Alice's record and permanently retains `GET`/`DELETE` on `my_realm` itself (see [Realm-Claim Lifecycle](#realm-claim-lifecycle)).
+!!! note
+
+    `my_realm` is now claimed. From this point on, the super admin who set Alice up also loses the ability to create further admins, manage credentials (Alice's own login and 2FA included), or update the config in `my_realm` — only Alice (and any admin she adds) can. The super admin can still read Alice's record and permanently retains `GET`/`DELETE` on `my_realm` itself (see [Realm-Claim Lifecycle](#realm-claim-lifecycle)).
 
 ---
 
@@ -343,9 +345,11 @@ Cookie: _ea_=<super_admin_cookie>
 }
 ```
 
-> **Warning:** This grants full administrative access to every realm and every user. Only perform this operation when necessary, and audit the super admin list regularly.
->
-> **Limitation:** this does **not** work for an admin that already exclusively belongs to a claimed realm (e.g. Alice above, once `my_realm` has been claimed) — see [Limitations and Known Caveats](#limitations-and-known-caveats).
+!!! warning
+
+    This grants full administrative access to every realm and every user. Only perform this operation when necessary, and audit the super admin list regularly.
+
+    **Limitation:** this does **not** work for an admin that already exclusively belongs to a claimed realm (e.g. Alice above, once `my_realm` has been claimed) — see [Limitations and Known Caveats](#limitations-and-known-caveats).
 
 ---
 
