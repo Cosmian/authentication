@@ -4,25 +4,6 @@ This document covers the session lifecycle, the three strategies for validating 
 
 ---
 
-## Table of Contents
-
-- [Session Management](#session-management)
-  - [Table of Contents](#table-of-contents)
-  - [The Session Cookie](#the-session-cookie)
-  - [Session Lifecycle](#session-lifecycle)
-  - [Session Validation Strategies](#session-validation-strategies)
-    - [Strategy 1 — Auth Verifier Session Endpoint (recommended)](#strategy-1--auth-verifier-session-endpoint-recommended)
-    - [Strategy 2 — Direct Session Store Query](#strategy-2--direct-session-store-query)
-    - [Strategy 3 — Offline JWT Validation](#strategy-3--offline-jwt-validation)
-  - [Session Actions — Bulk Logout](#session-actions--bulk-logout)
-    - [Log out everywhere else (keep current session)](#log-out-everywhere-else-keep-current-session)
-    - [Log out from every device](#log-out-from-every-device)
-    - [Cross-scheme bulk logout](#cross-scheme-bulk-logout)
-  - [Stale Session Cleanup](#stale-session-cleanup)
-  - [Session Parameters (per realm)](#session-parameters-per-realm)
-
----
-
 ## The Session Cookie
 
 On successful authentication, the server sets an `_ea_` cookie:
@@ -79,8 +60,9 @@ The stale-session collector (a background task) periodically purges expired sess
 
 Your API server can validate incoming sessions using three strategies. Choose based on your deployment's security requirements and performance constraints.
 
-```text
-Client ──► Your API ──► Validate Session ──► Authentication Verifier
+```mermaid
+flowchart LR
+  C[Client] --> API[Your API] --> V[Validate Session] --> AV[Authentication Verifier]
 ```
 
 ### Strategy 1 — Auth Verifier Session Endpoint (recommended)
@@ -137,7 +119,9 @@ This strategy reduces latency but requires shared database access and couples th
 
 The `_ea_` cookie value is a plain-text `cookie_string`; it is not a JWT. However, the `GET /whoami?realm={realm}` endpoint returns a signed JWT containing the session claims. Your API server can cache this JWT and validate it offline for a short window.
 
-> **Warning:** This approach delays session revocation visibility by the JWT's caching window. Use only when latency requirements preclude round-trips to the auth-verifier and you accept the security trade-off.
+!!! warning
+
+    This approach delays session revocation visibility by the JWT's caching window. Use only when latency requirements preclude round-trips to the auth-verifier and you accept the security trade-off.
 
 In practice, for most deployments Strategy 1 with a Redis session store provides sufficient performance.
 
