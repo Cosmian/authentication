@@ -141,7 +141,13 @@ jobs:
             if command -v apt-get >/dev/null 2>&1; then
               apt-get update -qq && apt-get install -y --no-install-recommends "$@"
             elif command -v dnf >/dev/null 2>&1; then
-              dnf install -y --nodocs "$@"
+              # mirrors.rockylinux.org can return an empty mirrorlist (seen for Rocky 10.3): retry on dl.rockylinux.org
+              dnf install -y --nodocs "$@" || {
+                sed -i -e 's/^mirrorlist=/#mirrorlist=/' \
+                  -e "s|^#baseurl=http://dl.rockylinux.org/\$contentdir|baseurl=https://dl.rockylinux.org/pub/rocky|" \
+                  /etc/yum.repos.d/rocky*.repo
+                dnf install -y --nodocs "$@"
+              }
             elif command -v microdnf >/dev/null 2>&1; then
               microdnf install -y "$@"
             else
