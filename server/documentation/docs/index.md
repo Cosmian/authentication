@@ -1,7 +1,99 @@
+<!-- markdownlint-disable-next-line MD041 -->
+<div class="ev-hero">
+<p class="ev-eyebrow">Access control</p>
 
-# Authentication Verifier Documentation
+# Authentication Verifier
 
-The Authentication Verifier handles many authentication methods while providing a simple and consistent interface for API servers to validate client sessions.
+<p class="ev-lead">The Authentication Verifier handles many authentication methods while providing a simple and consistent interface for API servers to validate client sessions.</p>
+<p class="ev-cta"><a class="ev-btn" href="getting_started.html">Get started</a><a class="ev-btn" href="https://eviden.com/en/contact/experts">Speak with an expert</a></p>
+</div>
+
+<p class="ev-eyebrow">Overview</p>
+
+## Many ways to log in, one session check
+
+The Authentication Verifier provides login mechanisms that issue a session cookie, which API servers then use to validate each incoming request. Clients authenticate in isolated realms, each with its own encryption key, session settings and allowed authentication methods.
+
+Humans log in with a password and TOTP, a client certificate, an OpenID Connect token or SAML single sign-on; workloads use AppRole credentials or Kubernetes service-account tokens. Your API validates every session the same way, whatever the method.
+
+<div class="ev-anim" data-product="auth" data-video-base="videos/"></div>
+
+<p class="ev-eyebrow">Key features</p>
+
+## What sets Authentication Verifier apart
+
+<div class="ev-features">
+<div class="ev-feature"><span class="ev-icon" data-icon="id"></span><h3>Many login methods</h3><p>Eight authentication methods are currently implemented.</p><ul class="ev-check"><li>Username and password (HTTP Basic Auth, Argon2id-hashed passwords)</li><li>OAuth2, OpenID Connect: JWT bearer token (RS256 / ES256, JWKS-based)</li><li>Client certificate (mTLS, EC P-256)</li><li>Two-factor authentication using TOTP (RFC 6238)</li><li>SAML 2.0 single sign-on</li><li>AppRole</li><li>Kubernetes service-account</li><li>Token self-service</li></ul></div>
+<div class="ev-feature"><span class="ev-icon" data-icon="shield"></span><h3>Session validation for your APIs</h3><p>Once a client is authenticated, the server issues a session cookie that the client sends with each API request.</p><ul class="ev-check"><li>Your API validates the session cookie with the Authentication Verifier</li><li>The <a href="client_library.html"><code>auth_client</code> crate</a> provides session validation for API servers</li><li>Sessions are scoped to the realm the client logged into</li></ul></div>
+<div class="ev-feature"><span class="ev-icon" data-icon="box"></span><h3>Machine identities</h3><p>Workloads authenticate without a password.</p><ul class="ev-check"><li>AppRole: <code>role_id</code> + <code>secret_id</code> exchanged for an opaque app token</li><li>Kubernetes service-account JWTs for workloads running inside a cluster</li><li>Token self-service: lookup, renew and revoke app tokens</li></ul></div>
+<div class="ev-feature"><span class="ev-icon" data-icon="x"></span><h3>Cross-scheme logout</h3><p>Your API can list all active sessions of a client, whatever the authentication scheme, and revoke any of them.</p><ul class="ev-check"><li>Single active session enforcement</li><li>Security event response</li><li>Account takeover mitigation</li></ul></div>
+</div>
+
+<p class="ev-eyebrow">Benefits</p>
+
+## Authentication that your APIs can trust
+
+<div class="ev-benefits">
+<div class="ev-benefit"><span class="ev-letter" aria-hidden="true">O</span><h3>One session check for every method</h3><p>Password, JWT, certificate, TOTP and SAML logins all end with the same session cookie.</p><ul class="ev-check"><li>Your API validates sessions one way, whatever the login method</li></ul></div>
+<div class="ev-benefit"><span class="ev-letter" aria-hidden="true">Z</span><h3>Zero-trust APIs</h3><p>The API server validates every incoming request with the Authentication Verifier.</p><ul class="ev-check"><li>Revoked sessions are invalidated immediately</li><li>Clients of revoked sessions receive 401 on their next request</li></ul></div>
+<div class="ev-benefit"><span class="ev-letter" aria-hidden="true">M</span><h3>Machines and humans alike</h3><p>People and workloads authenticate against the same server.</p><ul class="ev-check"><li>AppRole and Kubernetes service accounts for machines</li><li>Passwords, certificates, OpenID Connect and SAML for people</li></ul></div>
+</div>
+
+<p class="ev-eyebrow">Why Eviden</p>
+
+## Why choose Authentication Verifier
+
+<div class="ev-why">
+<div><h3>Argon2id and RFC 6238</h3><p>Passwords are stored as Argon2id hashes, and two-factor authentication uses TOTP codes as defined in RFC 6238.</p></div>
+<div><h3>Isolated realms</h3><p>Every authentication operation is scoped to a realm: an isolated authentication domain with its own encryption key, session settings and allowed authentication methods. Realm admins administer only their own realms.</p></div>
+<div><h3>Works with Eviden KMS</h3><p>The Eviden KMS accepts Authentication Verifier tokens in its OPA-based <a href="../key_management_system/configuration/authorization/mode3.html">authorization mode 3</a>.</p></div>
+</div>
+
+<p class="ev-eyebrow">FAQ</p>
+
+## Frequently asked questions
+
+<div class="ev-faq">
+<details><summary><span class="ev-faq__n">01</span><span>What is the Authentication Verifier?</span></summary><div class="ev-faq__a"><p>A server that handles many authentication methods while providing a simple and consistent interface for API servers to validate client sessions. After login, it issues a session cookie that API servers validate on each request.</p></div></details>
+<details><summary><span class="ev-faq__n">02</span><span>Which authentication methods does it support?</span></summary><div class="ev-faq__a"><p>Currently implemented: username and password (Argon2id), OAuth2 / OpenID Connect JWT bearer tokens, client certificates (mTLS), TOTP two-factor authentication, SAML 2.0 single sign-on, AppRole, Kubernetes service accounts and token self-service.</p><p>Planned: OpenID4 Verifiable Proofs (decentralized identity), passwordless authentication (WebAuthn, hardware tokens), and two-factor authentication using WebAuthn, hardware tokens or OOB (SMS/Email).</p></div></details>
+<details><summary><span class="ev-faq__n">03</span><span>How does an API validate a session?</span></summary><div class="ev-faq__a"><p>The client sends its session cookie with each request; the API server validates it with the Authentication Verifier, for example with the <a href="client_library.html"><code>auth_client</code> crate</a>. See <a href="session_management.html">Session management</a> for the validation strategies.</p></div></details>
+<details><summary><span class="ev-faq__n">04</span><span>How do I force a user to log out everywhere?</span></summary><div class="ev-faq__a"><p>Call <code>POST /sessions/realms/{realm}/clients</code> to list the user's sessions across authentication schemes, then <code>DELETE /sessions</code> with the session IDs to revoke. Those clients receive 401 on their next request. See <a href="#cross-scheme-session-lookup-and-forced-logout">Cross-scheme session lookup and forced logout</a>.</p></div></details>
+</div>
+
+<p class="ev-eyebrow">Factsheet</p>
+
+## At a glance
+
+<div class="ev-factsheet">
+<ul class="ev-check"><li><strong>Login methods</strong>: password, OpenID Connect JWT, mTLS, TOTP, SAML 2.0, AppRole, Kubernetes service accounts</li><li><strong>Session check</strong>: one session cookie, validated by your API on each request</li><li><strong>Isolation</strong>: realms with their own encryption key, session settings and methods</li><li><strong>Logout</strong>: list and revoke a user's sessions across every scheme</li></ul>
+<p class="ev-cta"><a class="ev-btn" href="getting_started.html">Get started</a><a class="ev-btn" href="https://eviden.com/en/contact/experts">Speak with an expert</a></p>
+</div>
+
+<p class="ev-eyebrow">Discover</p>
+
+## Other Eviden products
+
+<div class="cards">
+<a class="card" href="../key_management_system/index.html"><strong>Eviden KMS</strong><span>Open-source, scalable key management system, KMIP 1.x/2.x compliant</span></a>
+<a class="card" href="../eviden_vm/index.html"><strong>Eviden VM</strong><span>Secure data in any running application in the cloud</span></a>
+<a class="card" href="../eviden_ai/overview.html"><strong>Eviden AI</strong><span>Run AI models with built-in privacy and security features</span></a>
+<a class="card" href="../eviden_enclave/overview.html"><strong>Eviden Enclave</strong><span>Protect algorithms and data in the cloud and on third-party premises</span></a>
+<a class="card" href="../findex/index.html"><strong>Findex Server</strong><span>Run encrypted queries on an encrypted index</span></a>
+<a class="card" href="../key_management_system/kms_clients/index.html"><strong>Eviden CLI</strong><span>Command-line interface for the KMS and Findex Server</span></a>
+<a class="card" href="../encrypt/covercrypt.html"><strong>Covercrypt</strong><span>Post-quantum encryption with access policies and traceable keys</span></a>
+</div>
+
+## Documentation
+
+<div class="cards">
+<a class="card" href="installation.html"><strong>Installation</strong><span>This guide covers deploying the Authentication Verifier as a running service…</span></a>
+<a class="card" href="getting_started.html"><strong>Getting started</strong><span>This guide walks through a first session with the Authentication Verifier…</span></a>
+<a class="card" href="server_configuration.html"><strong>Server configuration</strong><span>The Authentication Verifier is configured entirely through a TOML file.</span></a>
+<a class="card" href="authentication_flows.html"><strong>Authentication</strong><span>This document describes every authentication flow supported by the…</span></a>
+<a class="card" href="authorization_and_administration.html"><strong>Authorization and administration</strong><span>This document explains Auth's two-tier authorization model, how super admins…</span></a>
+<a class="card" href="client_library.html"><strong>Client library</strong><span>The auth_client crate provides an HTTP client and shared types for interacting…</span></a>
+<a class="card" href="api_reference.html"><strong>API reference</strong><span>Complete reference for all HTTP endpoints exposed by the Authentication…</span></a>
+</div>
 
 ## Introduction
 
